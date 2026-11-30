@@ -1,0 +1,3488 @@
+import hashlib
+import hmac
+import os
+import re
+import secrets
+import sqlite3
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from flask import Flask, Response, jsonify, request, session
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
+app.config.update(
+    MAX_CONTENT_LENGTH=4 * 1024 * 1024,
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=bool(os.environ.get("DATABASE_URL") or os.environ.get("RENDER")),
+)
+PLANNER_DATABASE = Path(os.environ.get("SEVEN_DIAMOND_DATABASE", Path(__file__).with_name("shared_planner.sqlite3")))
+DATABASE_URL = os.environ.get("DATABASE_URL")
+BACKUP_PLANNER_DATABASE = Path(os.environ.get("SEVEN_DIAMOND_BACKUP_DATABASE", Path(__file__).with_name("shared_planner.backup.sqlite3")))
+BACKUP_DATABASE_URL = os.environ.get("BACKUP_DATABASE_URL")
+ADMIN_PASSCODE = os.environ.get("ADMIN_PASSCODE")
+PLANNER_DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")
+PLANNER_COLLECTIONS = ("schedule", "tasks")
+PROFILE_USERNAME_PATTERN = re.compile(r"[\w.-]{2,24}", re.UNICODE)
+SCHEDULE_IMAGE_MAX_LENGTH = 2_000_000
+_last_backup_revision = None
+
+
+def connect_planner_database(backup=False):
+    database_url = BACKUP_DATABASE_URL if backup else DATABASE_URL
+    database_path = BACKUP_PLANNER_DATABASE if backup else PLANNER_DATABASE
+    if database_url:
+        import psycopg
+
+        return psycopg.connect(database_url, connect_timeout=10)
+    return sqlite3.connect(database_path, timeout=10)
+
+
+def execute_planner_query(connection, query, parameters=()):
+    if not isinstance(connection, sqlite3.Connection):
+        query = query.replace("?", "%s")
+    return connection.execute(query, parameters)
+
+
+def initialize_planner_database(backup=False):
+    connection = connect_planner_database(backup)
+    try:
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS planner_entries (
+                id TEXT PRIMARY KEY,
+                day TEXT NOT NULL,
+                collection TEXT NOT NULL,
+                title TEXT NOT NULL,
+                time TEXT NOT NULL,
+                completed INTEGER NOT NULL DEFAULT 0,
+                image_data TEXT NOT NULL DEFAULT ''
+            )"""
+        )
+        if isinstance(connection, sqlite3.Connection):
+            entry_columns = {row[1] for row in connection.execute("PRAGMA table_info(planner_entries)")}
+        else:
+            entry_columns = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'planner_entries' AND column_name = 'image_data'"
+                ).fetchall()
+            }
+        if "image_data" not in entry_columns:
+            connection.execute(
+                "ALTER TABLE planner_entries ADD COLUMN image_data TEXT NOT NULL DEFAULT ''"
+            )
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS planner_revision (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                revision INTEGER NOT NULL
+            )"""
+        )
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS planner_profiles (
+                profile_id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                avatar_data TEXT NOT NULL DEFAULT '',
+                bio TEXT NOT NULL DEFAULT '',
+                updated_at DOUBLE PRECISION NOT NULL
+            )"""
+        )
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS planner_presence (
+                profile_id TEXT PRIMARY KEY,
+                last_seen DOUBLE PRECISION NOT NULL
+            )"""
+        )
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS planner_score_events (
+                id TEXT PRIMARY KEY,
+                person_key TEXT NOT NULL,
+                person_name TEXT NOT NULL,
+                points_delta INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                created_at DOUBLE PRECISION NOT NULL
+            )"""
+        )
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS planner_people (
+                person_key TEXT PRIMARY KEY,
+                name_key TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                access_code_hash TEXT NOT NULL,
+                is_admin INTEGER NOT NULL DEFAULT 0,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                access_version INTEGER NOT NULL DEFAULT 1,
+                created_at DOUBLE PRECISION NOT NULL
+            )"""
+        )
+        if isinstance(connection, sqlite3.Connection):
+            person_columns = {row[1] for row in connection.execute("PRAGMA table_info(planner_people)")}
+        else:
+            person_columns = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'planner_people' AND column_name = 'access_version'"
+                ).fetchall()
+            }
+        if "access_version" not in person_columns:
+            connection.execute(
+                "ALTER TABLE planner_people ADD COLUMN access_version INTEGER NOT NULL DEFAULT 1"
+            )
+        connection.execute(
+            "INSERT INTO planner_revision (id, revision) VALUES (1, 0) ON CONFLICT (id) DO NOTHING"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def read_profile_records(backup=False):
+    initialize_planner_database(backup)
+    connection = connect_planner_database(backup)
+    try:
+        rows = execute_planner_query(
+            connection,
+            "SELECT profile_id, username, avatar_data, bio, updated_at FROM planner_profiles",
+        ).fetchall()
+    finally:
+        connection.close()
+    return [
+        {"profileId": row[0], "username": row[1], "avatarData": row[2], "bio": row[3], "updatedAt": row[4]}
+        for row in rows
+    ]
+
+
+def read_score_events(backup=False):
+    initialize_planner_database(backup)
+    connection = connect_planner_database(backup)
+    try:
+        rows = execute_planner_query(
+            connection,
+            """SELECT id, person_key, person_name, points_delta, reason, created_at
+               FROM planner_score_events ORDER BY created_at DESC""",
+        ).fetchall()
+    finally:
+        connection.close()
+    return [
+        {
+            "id": row[0],
+            "personKey": row[1],
+            "personName": row[2],
+            "pointsDelta": row[3],
+            "reason": row[4],
+            "createdAt": row[5],
+        }
+        for row in rows
+    ]
+
+
+def hash_access_code(access_code):
+    return hmac.new(
+        app.secret_key.encode("utf-8"),
+        access_code.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def normalize_person_name(name):
+    display_name = " ".join(name.split())
+    return display_name, display_name.casefold()
+
+
+def read_people(backup=False):
+    initialize_planner_database(backup)
+    connection = connect_planner_database(backup)
+    try:
+        rows = execute_planner_query(
+            connection,
+            """SELECT person_key, name_key, display_name, access_code_hash,
+                      is_admin, is_active, access_version, created_at
+               FROM planner_people ORDER BY LOWER(display_name)""",
+        ).fetchall()
+    finally:
+        connection.close()
+    return [
+        {
+            "personKey": row[0],
+            "nameKey": row[1],
+            "displayName": row[2],
+            "accessCodeHash": row[3],
+            "isAdmin": bool(row[4]),
+            "isActive": bool(row[5]),
+            "accessVersion": row[6],
+            "createdAt": row[7],
+        }
+        for row in rows
+    ]
+
+
+def read_person(person_key, backup=False):
+    initialize_planner_database(backup)
+    connection = connect_planner_database(backup)
+    try:
+        row = execute_planner_query(
+            connection,
+            """SELECT person_key, name_key, display_name, access_code_hash,
+                      is_admin, is_active, access_version, created_at
+               FROM planner_people WHERE person_key = ?""",
+            (person_key,),
+        ).fetchone()
+    finally:
+        connection.close()
+    if row is None:
+        return None
+    return {
+        "personKey": row[0],
+        "nameKey": row[1],
+        "displayName": row[2],
+        "accessCodeHash": row[3],
+        "isAdmin": bool(row[4]),
+        "isActive": bool(row[5]),
+        "accessVersion": row[6],
+        "createdAt": row[7],
+    }
+
+
+def apply_person_change(person, backup=False):
+    initialize_planner_database(backup)
+    connection = connect_planner_database(backup)
+    try:
+        database_url = BACKUP_DATABASE_URL if backup else DATABASE_URL
+        connection.execute("BEGIN" if database_url else "BEGIN IMMEDIATE")
+        execute_planner_query(
+            connection,
+            """INSERT INTO planner_people
+               (person_key, name_key, display_name, access_code_hash, is_admin, is_active, access_version, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(person_key) DO UPDATE SET name_key=excluded.name_key,
+                   display_name=excluded.display_name, access_code_hash=excluded.access_code_hash,
+                   is_admin=excluded.is_admin, is_active=excluded.is_active,
+                   access_version=excluded.access_version""",
+            (
+                person["personKey"],
+                person["nameKey"],
+                person["displayName"],
+                person["accessCodeHash"],
+                int(person["isAdmin"]),
+                int(person["isActive"]),
+                person["accessVersion"],
+                person["createdAt"],
+            ),
+        )
+        execute_planner_query(
+            connection,
+            "UPDATE planner_revision SET revision = revision + 1 WHERE id = 1",
+        )
+        revision = execute_planner_query(
+            connection,
+            "SELECT revision FROM planner_revision WHERE id = 1",
+        ).fetchone()[0]
+        connection.commit()
+        return revision
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def read_scoreboard(backup=False):
+    initialize_planner_database(backup)
+    connection = connect_planner_database(backup)
+    try:
+        scores = execute_planner_query(
+            connection,
+            """SELECT person_key, MAX(person_name), SUM(points_delta)
+               FROM planner_score_events GROUP BY person_key
+               ORDER BY SUM(points_delta) DESC, LOWER(MAX(person_name))""",
+        ).fetchall()
+        events = execute_planner_query(
+            connection,
+            """SELECT id, person_key, person_name, points_delta, reason, created_at
+               FROM planner_score_events ORDER BY created_at DESC LIMIT 100""",
+        ).fetchall()
+        revision = execute_planner_query(
+            connection,
+            "SELECT revision FROM planner_revision WHERE id = 1",
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    return {
+        "scores": [{"personKey": row[0], "personName": row[1], "points": row[2]} for row in scores],
+        "events": [
+            {
+                "id": row[0],
+                "personKey": row[1],
+                "personName": row[2],
+                "pointsDelta": row[3],
+                "reason": row[4],
+                "createdAt": row[5],
+            }
+            for row in events
+        ],
+        "revision": revision,
+    }
+
+
+def read_person_points(person_key, backup=False):
+    initialize_planner_database(backup)
+    connection = connect_planner_database(backup)
+    try:
+        result = execute_planner_query(
+            connection,
+            """SELECT COALESCE(SUM(points_delta), 0)
+               FROM planner_score_events WHERE person_key = ?""",
+            (person_key,),
+        ).fetchone()
+        revision = execute_planner_query(
+            connection,
+            "SELECT revision FROM planner_revision WHERE id = 1",
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    return result[0], revision
+
+
+def apply_score_event(event, backup=False):
+    initialize_planner_database(backup)
+    connection = connect_planner_database(backup)
+    try:
+        database_url = BACKUP_DATABASE_URL if backup else DATABASE_URL
+        connection.execute("BEGIN" if database_url else "BEGIN IMMEDIATE")
+        execute_planner_query(
+            connection,
+            """INSERT INTO planner_score_events
+               (id, person_key, person_name, points_delta, reason, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                event["id"],
+                event["personKey"],
+                event["personName"],
+                event["pointsDelta"],
+                event["reason"],
+                event["createdAt"],
+            ),
+        )
+        execute_planner_query(
+            connection,
+            "UPDATE planner_revision SET revision = revision + 1 WHERE id = 1",
+        )
+        revision = execute_planner_query(
+            connection,
+            "SELECT revision FROM planner_revision WHERE id = 1",
+        ).fetchone()[0]
+        connection.commit()
+        return revision
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def read_profile_record(profile_id, backup=False):
+    initialize_planner_database(backup)
+    connection = connect_planner_database(backup)
+    try:
+        row = execute_planner_query(
+            connection,
+            "SELECT profile_id, username, avatar_data, bio, updated_at FROM planner_profiles WHERE profile_id = ?",
+            (profile_id,),
+        ).fetchone()
+    finally:
+        connection.close()
+    if row is None:
+        return None
+    return {"profileId": row[0], "username": row[1], "avatarData": row[2], "bio": row[3], "updatedAt": row[4]}
+
+
+def apply_profile_change(profile, backup=False):
+    initialize_planner_database(backup)
+    connection = connect_planner_database(backup)
+    try:
+        database_url = BACKUP_DATABASE_URL if backup else DATABASE_URL
+        connection.execute("BEGIN" if database_url else "BEGIN IMMEDIATE")
+        execute_planner_query(
+            connection,
+            """INSERT INTO planner_profiles (profile_id, username, avatar_data, bio, updated_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(profile_id) DO UPDATE SET username=excluded.username,
+                   avatar_data=excluded.avatar_data, bio=excluded.bio, updated_at=excluded.updated_at""",
+            (profile["profileId"], profile["username"], profile["avatarData"], profile["bio"], profile["updatedAt"]),
+        )
+        execute_planner_query(
+            connection,
+            "UPDATE planner_revision SET revision = revision + 1 WHERE id = 1",
+        )
+        revision = execute_planner_query(
+            connection,
+            "SELECT revision FROM planner_revision WHERE id = 1",
+        ).fetchone()[0]
+        connection.commit()
+        return revision
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def read_planner_snapshot(backup=False):
+    initialize_planner_database(backup)
+    state = {day: {collection: [] for collection in PLANNER_COLLECTIONS} for day in PLANNER_DAYS}
+    connection = connect_planner_database(backup)
+    try:
+        rows = execute_planner_query(
+            connection,
+            "SELECT id, day, collection, title, time, completed, image_data FROM planner_entries"
+        ).fetchall()
+        revision = execute_planner_query(
+            connection,
+            "SELECT revision FROM planner_revision WHERE id = 1"
+        ).fetchone()[0]
+    finally:
+        connection.close()
+
+    for entry_id, day, collection, title, time, completed, image_data in rows:
+        entry = {"id": entry_id, "title": title, "time": time}
+        if image_data:
+            entry["imageData"] = image_data
+        if collection == "tasks":
+            entry["completed"] = bool(completed)
+        state[day][collection].append(entry)
+
+    return state, revision
+
+
+def restore_primary_snapshot(state, revision):
+    profiles = read_profile_records(backup=True)
+    score_events = read_score_events(backup=True)
+    people = read_people(backup=True)
+    initialize_planner_database()
+    connection = connect_planner_database()
+    try:
+        connection.execute("BEGIN" if DATABASE_URL else "BEGIN IMMEDIATE")
+        execute_planner_query(connection, "DELETE FROM planner_entries")
+        execute_planner_query(connection, "DELETE FROM planner_profiles")
+        execute_planner_query(connection, "DELETE FROM planner_presence")
+        execute_planner_query(connection, "DELETE FROM planner_score_events")
+        execute_planner_query(connection, "DELETE FROM planner_people")
+        for day in PLANNER_DAYS:
+            for collection in PLANNER_COLLECTIONS:
+                for item in state[day][collection]:
+                    completed = int(collection == "tasks" and item.get("completed") is True)
+                    execute_planner_query(
+                        connection,
+                        """INSERT INTO planner_entries
+                           (id, day, collection, title, time, completed, image_data)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        (item["id"], day, collection, item["title"], item["time"], completed, item.get("imageData", "")),
+                    )
+        for profile in profiles:
+            execute_planner_query(
+                connection,
+                """INSERT INTO planner_profiles (profile_id, username, avatar_data, bio, updated_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (profile["profileId"], profile["username"], profile["avatarData"], profile["bio"], profile["updatedAt"]),
+            )
+        for event in score_events:
+            execute_planner_query(
+                connection,
+                """INSERT INTO planner_score_events
+                   (id, person_key, person_name, points_delta, reason, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (event["id"], event["personKey"], event["personName"], event["pointsDelta"], event["reason"], event["createdAt"]),
+            )
+        for person in people:
+            execute_planner_query(
+                connection,
+                """INSERT INTO planner_people
+                   (person_key, name_key, display_name, access_code_hash, is_admin, is_active, access_version, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    person["personKey"],
+                    person["nameKey"],
+                    person["displayName"],
+                    person["accessCodeHash"],
+                    int(person["isAdmin"]),
+                    int(person["isActive"]),
+                    person["accessVersion"],
+                    person["createdAt"],
+                ),
+            )
+        execute_planner_query(
+            connection,
+            "UPDATE planner_revision SET revision = ? WHERE id = 1",
+            (revision,),
+        )
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+@app.get("/api/planner")
+def get_shared_planner():
+    global _last_backup_revision
+    try:
+        state, revision = read_planner_snapshot()
+    except Exception:
+        app.logger.exception("Primary planner database is unavailable; reading backup")
+        try:
+            state, revision = read_planner_snapshot(backup=True)
+            _last_backup_revision = revision
+            try:
+                restore_primary_snapshot(state, revision)
+            except Exception:
+                app.logger.exception("Could not restore the primary planner database")
+            return jsonify(state=state, revision=revision, source="backup")
+        except Exception:
+            app.logger.exception("Primary and backup planner databases are unavailable")
+            return jsonify(error="The shared schedule is temporarily unavailable."), 503
+
+    if _last_backup_revision is None:
+        try:
+            _, _last_backup_revision = read_planner_snapshot(backup=True)
+        except Exception:
+            app.logger.exception("Could not read the planner backup revision")
+            _last_backup_revision = -1
+
+    if revision < _last_backup_revision:
+        try:
+            state, revision = read_planner_snapshot(backup=True)
+            restore_primary_snapshot(state, revision)
+            app.logger.warning("Restored the primary planner from its backup")
+        except Exception:
+            app.logger.exception("Could not restore the primary planner from its backup")
+            return jsonify(state=state, revision=revision, source="backup"), 200
+
+    return jsonify(state=state, revision=revision)
+
+
+def apply_planner_change(change, backup=False):
+    initialize_planner_database(backup)
+    connection = connect_planner_database(backup)
+    try:
+        database_url = BACKUP_DATABASE_URL if backup else DATABASE_URL
+        connection.execute("BEGIN" if database_url else "BEGIN IMMEDIATE")
+        action = change["action"]
+        day = change["day"]
+        collection = change["collection"]
+        if action == "upsert":
+            item = change["item"]
+            completed = int(collection == "tasks" and item.get("completed") is True)
+            execute_planner_query(
+                connection,
+                """INSERT INTO planner_entries
+                   (id, day, collection, title, time, completed, image_data)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET day=excluded.day,
+                       collection=excluded.collection, title=excluded.title,
+                       time=excluded.time, completed=excluded.completed,
+                       image_data=excluded.image_data""",
+                (item["id"], day, collection, item["title"], item["time"], completed, item.get("imageData", "")),
+            )
+            execute_planner_query(
+                connection,
+                "UPDATE planner_revision SET revision = revision + 1 WHERE id = 1",
+            )
+        else:
+            deleted = execute_planner_query(
+                connection,
+                "DELETE FROM planner_entries WHERE id = ? AND day = ? AND collection = ?",
+                (change["itemId"], day, collection),
+            ).rowcount
+            if deleted:
+                execute_planner_query(
+                    connection,
+                    "UPDATE planner_revision SET revision = revision + 1 WHERE id = 1",
+                )
+
+        revision = execute_planner_query(
+            connection,
+            "SELECT revision FROM planner_revision WHERE id = 1",
+        ).fetchone()[0]
+        connection.commit()
+        return revision
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+@app.post("/api/planner/change")
+def change_shared_planner():
+    global _last_backup_revision
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error="A JSON change is required."), 400
+
+    action = payload.get("action")
+    day = payload.get("day")
+    collection = payload.get("collection")
+    if day not in PLANNER_DAYS or collection not in PLANNER_COLLECTIONS:
+        return jsonify(error="Choose a weekday and planner section."), 400
+    if action not in ("upsert", "remove"):
+        return jsonify(error="Unknown planner change."), 400
+
+    if action == "upsert":
+        item = payload.get("item")
+        if not isinstance(item, dict):
+            return jsonify(error="A planner item is required."), 400
+        entry_id = item.get("id")
+        title = item.get("title")
+        time = item.get("time")
+        image_data = item.get("imageData", "")
+        if not isinstance(entry_id, str) or not entry_id or len(entry_id) > 100:
+            return jsonify(error="Invalid planner item ID."), 400
+        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 90:
+            return jsonify(error="Enter a title up to 90 characters."), 400
+        if not isinstance(time, str):
+            return jsonify(error="Choose a valid time."), 400
+        try:
+            datetime.strptime(time, "%H:%M")
+        except ValueError:
+            return jsonify(error="Choose a valid time."), 400
+        if not isinstance(image_data, str) or len(image_data) > SCHEDULE_IMAGE_MAX_LENGTH:
+            return jsonify(error="Schedule images must be smaller than 1.5 MB after resizing."), 400
+        if image_data and not image_data.startswith(
+            ("data:image/jpeg;base64,", "data:image/png;base64,", "data:image/webp;base64,")
+        ):
+            return jsonify(error="Use a JPEG, PNG, or WebP schedule image."), 400
+        change = {**payload, "item": {**item, "title": title.strip(), "imageData": image_data}}
+    else:
+        entry_id = payload.get("itemId")
+        if not isinstance(entry_id, str) or not entry_id:
+            return jsonify(error="A planner item ID is required."), 400
+        change = payload
+
+    if DATABASE_URL and not BACKUP_DATABASE_URL:
+        return jsonify(error="Configure BACKUP_DATABASE_URL before editing the shared schedule."), 503
+
+    try:
+        _last_backup_revision = apply_planner_change(change, backup=True)
+    except Exception:
+        app.logger.exception("Planner backup update failed")
+        return jsonify(error="The backup could not be updated; the change was not accepted."), 503
+
+    try:
+        revision = apply_planner_change(change)
+    except Exception:
+        app.logger.exception("Backup updated, but primary failed; it will be restored from backup")
+        return jsonify(revision=_last_backup_revision, source="backup"), 200
+
+    return jsonify(revision=revision, backupRevision=_last_backup_revision)
+
+
+def admin_required():
+    if session.get("is_admin") is not True:
+        return False
+    if session.get("bootstrap_admin") is True:
+        return True
+    person_key = session.get("person_key")
+    if not isinstance(person_key, str):
+        return False
+    try:
+        person = read_person(person_key)
+    except Exception:
+        app.logger.exception("Could not verify admin membership")
+        return False
+    if (
+        person is None
+        or not person["isActive"]
+        or not person["isAdmin"]
+        or session.get("access_version") != person["accessVersion"]
+    ):
+        session.clear()
+        return False
+    return True
+
+
+@app.after_request
+def prevent_admin_api_caching(response):
+    if request.path.startswith("/api/admin/") or request.path.startswith("/api/my/") or request.path.startswith("/api/access/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.get("/api/admin/session")
+def get_admin_session():
+    try:
+        configured = bool(ADMIN_PASSCODE) or any(
+            person["isAdmin"] and person["isActive"] for person in read_people()
+        )
+    except Exception:
+        app.logger.exception("Could not check whether admin access is configured")
+        return jsonify(error="Admin access is temporarily unavailable."), 503
+    return jsonify(
+        configured=configured,
+        authenticated=admin_required(),
+        personName=session.get("display_name", ""),
+    )
+
+
+@app.get("/api/access/session")
+def get_access_session():
+    person_key = session.get("person_key")
+    if not isinstance(person_key, str):
+        return jsonify(authenticated=False, isAdmin=admin_required())
+    try:
+        person = read_person(person_key)
+    except Exception:
+        app.logger.exception("Could not verify access-code session")
+        return jsonify(error="Access verification is temporarily unavailable."), 503
+    if (
+        person is None
+        or not person["isActive"]
+        or session.get("access_version") != person["accessVersion"]
+    ):
+        session.clear()
+        return jsonify(authenticated=False, isAdmin=False)
+    return jsonify(
+        authenticated=True,
+        isAdmin=person["isAdmin"],
+        personName=person["displayName"],
+    )
+
+
+@app.post("/api/access/login")
+def login_access_code():
+    payload = request.get_json(silent=True)
+    access_code = payload.get("accessCode") if isinstance(payload, dict) else None
+    if not isinstance(access_code, str) or not access_code.strip() or len(access_code) > 256:
+        return jsonify(error="Enter a valid access code."), 400
+    access_code = access_code.strip()
+    if ADMIN_PASSCODE and hmac.compare_digest(access_code, ADMIN_PASSCODE):
+        try:
+            if any(person["isAdmin"] and person["isActive"] for person in read_people()):
+                return jsonify(error="The owner setup code is disabled. Use your named admin access code."), 401
+        except Exception:
+            app.logger.exception("Could not verify whether owner setup access is still available")
+            return jsonify(error="Access-code sign-in is temporarily unavailable."), 503
+        session.clear()
+        session["is_admin"] = True
+        session["bootstrap_admin"] = True
+        session["display_name"] = "Site administrator"
+        session.permanent = True
+        return jsonify(authenticated=True, isAdmin=True, personName="Site administrator")
+    try:
+        initialize_planner_database()
+        connection = connect_planner_database()
+        try:
+            row = execute_planner_query(
+                connection,
+                """SELECT person_key, display_name, is_admin, access_version
+                   FROM planner_people
+                   WHERE access_code_hash = ? AND is_active = 1""",
+                (hash_access_code(access_code),),
+            ).fetchone()
+        finally:
+            connection.close()
+    except Exception:
+        app.logger.exception("Could not verify access code")
+        return jsonify(error="Access-code sign-in is temporarily unavailable."), 503
+    if row is None:
+        return jsonify(error="That access code is not valid or has been disabled."), 401
+    session.clear()
+    session["person_key"] = row[0]
+    session["display_name"] = row[1]
+    session["is_admin"] = bool(row[2])
+    session["access_version"] = row[3]
+    session.permanent = True
+    return jsonify(authenticated=True, isAdmin=bool(row[2]), personName=row[1])
+
+
+@app.post("/api/access/logout")
+def logout_access_code():
+    session.clear()
+    return jsonify(authenticated=False)
+
+
+@app.get("/api/my/points")
+def get_my_points():
+    person_key = session.get("person_key")
+    if not isinstance(person_key, str):
+        return jsonify(error="Enter your personal access code to see your points."), 401
+    try:
+        person = read_person(person_key)
+        if (
+            person is None
+            or not person["isActive"]
+            or session.get("access_version") != person["accessVersion"]
+        ):
+            session.clear()
+            return jsonify(error="This access code is no longer active."), 401
+        try:
+            points, revision = read_person_points(person_key)
+            try:
+                backup_points, backup_revision = read_person_points(person_key, backup=True)
+                if backup_revision > revision:
+                    points = backup_points
+            except Exception:
+                app.logger.exception("Could not read backup personal points")
+        except Exception:
+            app.logger.exception("Could not read primary personal points; trying backup")
+            points, _ = read_person_points(person_key, backup=True)
+        return jsonify(personName=person["displayName"], points=points)
+    except Exception:
+        app.logger.exception("Could not read personal points from primary or backup")
+        return jsonify(error="Your points are temporarily unavailable."), 503
+
+
+@app.get("/health")
+def health_check():
+    return jsonify(status="ok")
+
+
+def register_person(person, backup=False):
+    initialize_planner_database(backup)
+    connection = connect_planner_database(backup)
+    try:
+        database_url = BACKUP_DATABASE_URL if backup else DATABASE_URL
+        connection.execute("BEGIN" if database_url else "BEGIN IMMEDIATE")
+        execute_planner_query(
+            connection,
+            "UPDATE planner_score_events SET person_key = ? WHERE person_key = ?",
+            (person["personKey"], person["nameKey"]),
+        )
+        execute_planner_query(
+            connection,
+            """INSERT INTO planner_people
+               (person_key, name_key, display_name, access_code_hash, is_admin, is_active, access_version, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                person["personKey"],
+                person["nameKey"],
+                person["displayName"],
+                person["accessCodeHash"],
+                int(person["isAdmin"]),
+                1,
+                person["accessVersion"],
+                person["createdAt"],
+            ),
+        )
+        execute_planner_query(
+            connection,
+            "UPDATE planner_revision SET revision = revision + 1 WHERE id = 1",
+        )
+        revision = execute_planner_query(
+            connection,
+            "SELECT revision FROM planner_revision WHERE id = 1",
+        ).fetchone()[0]
+        connection.commit()
+        return revision
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+@app.route("/api/admin/people", methods=["GET", "POST"])
+def admin_people():
+    global _last_backup_revision
+    if not admin_required():
+        return jsonify(error="Admin access is required."), 401
+    if request.method == "GET":
+        try:
+            people = read_people()
+            return jsonify(
+                people=[
+                    {
+                        "personKey": person["personKey"],
+                        "displayName": person["displayName"],
+                        "isAdmin": person["isAdmin"],
+                        "isActive": person["isActive"],
+                        "createdAt": person["createdAt"],
+                    }
+                    for person in people
+                ]
+            )
+        except Exception:
+            app.logger.exception("Could not read the access roster")
+            return jsonify(error="The access roster is temporarily unavailable."), 503
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error="A person is required."), 400
+    display_name = payload.get("displayName")
+    is_admin = payload.get("isAdmin", False)
+    if not isinstance(display_name, str) or not display_name.strip() or len(display_name.strip()) > 60:
+        return jsonify(error="Enter a name up to 60 characters."), 400
+    if not isinstance(is_admin, bool):
+        return jsonify(error="Choose whether this person is an admin."), 400
+    display_name, name_key = normalize_person_name(display_name)
+    access_code = secrets.token_urlsafe(12)
+    person = {
+        "personKey": secrets.token_urlsafe(18),
+        "nameKey": name_key,
+        "displayName": display_name,
+        "accessCodeHash": hash_access_code(access_code),
+        "isAdmin": is_admin,
+        "isActive": True,
+        "accessVersion": 1,
+        "createdAt": time.time(),
+    }
+    if DATABASE_URL and not BACKUP_DATABASE_URL:
+        return jsonify(error="Configure BACKUP_DATABASE_URL before changing the access roster."), 503
+    try:
+        if any(existing["nameKey"] == name_key for existing in read_people()) or any(
+            existing["nameKey"] == name_key for existing in read_people(backup=True)
+        ):
+            return jsonify(error="A person with that name is already on the roster."), 409
+    except Exception:
+        app.logger.exception("Could not check the access roster before adding a person")
+        return jsonify(error="The access roster is temporarily unavailable."), 503
+    try:
+        backup_revision = register_person(person, backup=True)
+    except sqlite3.IntegrityError:
+        return jsonify(error="A person with that name is already on the roster."), 409
+    except Exception:
+        app.logger.exception("Access roster backup update failed")
+        return jsonify(error="The backup roster could not be updated; no access code was created."), 503
+    try:
+        register_person(person)
+    except Exception:
+        app.logger.exception("Backup roster updated, but primary roster failed")
+        _last_backup_revision = backup_revision
+        return jsonify(error="The person was added to the backup, but the primary needs restoration."), 503
+    _last_backup_revision = None
+    return jsonify(
+        person={
+            "personKey": person["personKey"],
+            "displayName": display_name,
+            "isAdmin": is_admin,
+            "isActive": True,
+        },
+        accessCode=access_code,
+    ), 201
+
+
+@app.patch("/api/admin/people/<person_key>")
+def update_admin_person(person_key):
+    global _last_backup_revision
+    if not admin_required():
+        return jsonify(error="Admin access is required."), 401
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error="Access changes are required."), 400
+    try:
+        person = read_person(person_key)
+        if person is None:
+            return jsonify(error="Person not found."), 404
+        if person_key == session.get("person_key") and (
+            payload.get("isAdmin") is False or payload.get("isActive") is False
+        ):
+            return jsonify(error="You cannot remove your own admin access."), 400
+        if "isAdmin" in payload:
+            if not isinstance(payload["isAdmin"], bool):
+                return jsonify(error="Admin access must be enabled or disabled."), 400
+            person["isAdmin"] = payload["isAdmin"]
+        if "isActive" in payload:
+            if not isinstance(payload["isActive"], bool):
+                return jsonify(error="Account access must be enabled or disabled."), 400
+            person["isActive"] = payload["isActive"]
+        person["accessVersion"] += 1
+        if DATABASE_URL and not BACKUP_DATABASE_URL:
+            return jsonify(error="Configure BACKUP_DATABASE_URL before changing the roster."), 503
+        backup_revision = apply_person_change(person, backup=True)
+        try:
+            revision = apply_person_change(person)
+        except Exception:
+            _last_backup_revision = backup_revision
+            raise
+        _last_backup_revision = revision
+        return jsonify(
+            person={
+                "personKey": person["personKey"],
+                "displayName": person["displayName"],
+                "isAdmin": person["isAdmin"],
+                "isActive": person["isActive"],
+            }
+        )
+    except Exception:
+        app.logger.exception("Could not update access roster membership")
+        return jsonify(error="The roster change could not be saved to both databases."), 503
+
+
+@app.post("/api/admin/people/<person_key>/regenerate-code")
+def regenerate_person_code(person_key):
+    global _last_backup_revision
+    if not admin_required():
+        return jsonify(error="Admin access is required."), 401
+    if DATABASE_URL and not BACKUP_DATABASE_URL:
+        return jsonify(error="Configure BACKUP_DATABASE_URL before changing access codes."), 503
+    try:
+        person = read_person(person_key)
+        if person is None:
+            return jsonify(error="Person not found."), 404
+        access_code = secrets.token_urlsafe(12)
+        person["accessCodeHash"] = hash_access_code(access_code)
+        person["accessVersion"] += 1
+        backup_revision = apply_person_change(person, backup=True)
+        try:
+            revision = apply_person_change(person)
+        except Exception:
+            _last_backup_revision = backup_revision
+            raise
+        _last_backup_revision = revision
+        return jsonify(accessCode=access_code)
+    except Exception:
+        app.logger.exception("Could not regenerate access code")
+        return jsonify(error="The access code could not be regenerated."), 503
+
+
+@app.route("/api/admin/scores", methods=["GET", "POST"])
+def admin_scores():
+    global _last_backup_revision
+    if not admin_required():
+        return jsonify(error="Admin access is required."), 401
+
+    if request.method == "GET":
+        try:
+            primary = read_scoreboard()
+            try:
+                backup = read_scoreboard(backup=True)
+            except Exception:
+                app.logger.exception("Could not read the backup scoreboard")
+                return jsonify(primary)
+            if backup["revision"] > primary["revision"]:
+                backup["source"] = "backup"
+                return jsonify(backup)
+            return jsonify(primary)
+        except Exception:
+            app.logger.exception("Could not read the primary scoreboard; trying backup")
+            try:
+                scoreboard = read_scoreboard(backup=True)
+                scoreboard["source"] = "backup"
+                return jsonify(scoreboard)
+            except Exception:
+                app.logger.exception("Primary and backup scoreboards are unavailable")
+                return jsonify(error="The scoreboard is temporarily unavailable."), 503
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error="A score update is required."), 400
+    person_key = payload.get("personKey")
+    points_delta = payload.get("pointsDelta")
+    reason = payload.get("reason", "")
+    if not isinstance(person_key, str) or not person_key:
+        return jsonify(error="Choose a person on the access roster."), 400
+    if type(points_delta) is not int or points_delta == 0 or abs(points_delta) > 100:
+        return jsonify(error="Choose a point change from 1 to 100 points."), 400
+    if not isinstance(reason, str) or len(reason.strip()) > 200:
+        return jsonify(error="The note must be 200 characters or fewer."), 400
+    if DATABASE_URL and not BACKUP_DATABASE_URL:
+        return jsonify(error="Configure BACKUP_DATABASE_URL before changing scores."), 503
+
+    try:
+        person = read_person(person_key)
+    except Exception:
+        app.logger.exception("Could not validate scoreboard member")
+        return jsonify(error="The access roster is temporarily unavailable."), 503
+    if person is None or not person["isActive"]:
+        return jsonify(error="Choose an active person on the access roster."), 400
+    event = {
+        "id": secrets.token_urlsafe(18),
+        "personKey": person["personKey"],
+        "personName": person["displayName"],
+        "pointsDelta": points_delta,
+        "reason": reason.strip(),
+        "createdAt": time.time(),
+    }
+    try:
+        _last_backup_revision = apply_score_event(event, backup=True)
+    except Exception:
+        app.logger.exception("Scoreboard backup update failed")
+        return jsonify(error="The backup could not be updated; the score was not accepted."), 503
+    try:
+        revision = apply_score_event(event)
+    except Exception:
+        app.logger.exception("Backup score updated, but primary failed")
+        return jsonify(event=event, source="backup", warning="The primary database will be restored."), 201
+    _last_backup_revision = revision
+    return jsonify(event=event), 201
+
+
+@app.get("/api/profiles/<profile_id>")
+def get_profile(profile_id):
+    if not profile_id or len(profile_id) > 100:
+        return jsonify(error="Invalid profile ID."), 400
+    try:
+        profile = read_profile_record(profile_id)
+        if profile is None:
+            profile = read_profile_record(profile_id, backup=True)
+            if profile is not None:
+                try:
+                    apply_profile_change(profile)
+                except Exception:
+                    app.logger.exception("Could not restore profile to the primary database")
+    except Exception:
+        app.logger.exception("Could not read planner profile")
+        return jsonify(error="The profile is temporarily unavailable."), 503
+    if profile is None:
+        return jsonify(error="Profile not found."), 404
+    return jsonify(profile)
+
+
+@app.post("/api/profiles")
+def save_profile():
+    global _last_backup_revision
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error="A profile is required."), 400
+    profile_id = payload.get("profileId")
+    username = payload.get("username")
+    avatar_data = payload.get("avatarData", "")
+    bio = payload.get("bio", "")
+    if not isinstance(profile_id, str) or not profile_id or len(profile_id) > 100:
+        return jsonify(error="Invalid profile ID."), 400
+    if not isinstance(username, str) or not PROFILE_USERNAME_PATTERN.fullmatch(username):
+        return jsonify(error="Use a 2-24 character username with letters, numbers, dots, dashes, or underscores."), 400
+    if not isinstance(avatar_data, str) or len(avatar_data) > 500_000:
+        return jsonify(error="Profile pictures must be smaller than 500 KB."), 400
+    if avatar_data and not avatar_data.startswith(("data:image/jpeg;base64,", "data:image/png;base64,", "data:image/webp;base64,")):
+        return jsonify(error="Use a JPEG, PNG, or WebP profile picture."), 400
+    if not isinstance(bio, str) or len(bio.strip()) > 160:
+        return jsonify(error="About text must be 160 characters or fewer."), 400
+    if DATABASE_URL and not BACKUP_DATABASE_URL:
+        return jsonify(error="Configure BACKUP_DATABASE_URL before saving profiles."), 503
+
+    profile = {
+        "profileId": profile_id,
+        "username": username,
+        "avatarData": avatar_data,
+        "bio": bio.strip(),
+        "updatedAt": time.time(),
+    }
+    try:
+        _last_backup_revision = apply_profile_change(profile, backup=True)
+    except Exception:
+        app.logger.exception("Profile backup update failed")
+        return jsonify(error="The profile backup could not be updated."), 503
+    try:
+        apply_profile_change(profile)
+    except Exception:
+        app.logger.exception("Backup updated, but primary profile save failed")
+        return jsonify(profile=profile, source="backup"), 200
+    return jsonify(profile=profile)
+
+
+@app.get("/api/presence")
+def get_presence():
+    cutoff = time.time() - 45
+    try:
+        initialize_planner_database()
+        connection = connect_planner_database()
+        try:
+            rows = execute_planner_query(
+                connection,
+                """SELECT profiles.profile_id, profiles.username, profiles.avatar_data, presence.last_seen
+                   FROM planner_presence AS presence
+                   JOIN planner_profiles AS profiles ON profiles.profile_id = presence.profile_id
+                   WHERE presence.last_seen >= ?
+                   ORDER BY profiles.username""",
+                (cutoff,),
+            ).fetchall()
+        finally:
+            connection.close()
+    except Exception:
+        app.logger.exception("Could not read active planner presence")
+        return jsonify(error="Active users are temporarily unavailable."), 503
+    users = [
+        {"profileId": row[0], "username": row[1], "avatarData": row[2], "lastSeen": row[3]}
+        for row in rows
+    ]
+    return jsonify(users=users)
+
+
+@app.post("/api/presence")
+def update_presence():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error="Presence data is required."), 400
+    profile_id = payload.get("profileId")
+    active = payload.get("active")
+    if not isinstance(profile_id, str) or not profile_id or len(profile_id) > 100 or not isinstance(active, bool):
+        return jsonify(error="Invalid presence data."), 400
+
+    try:
+        initialize_planner_database()
+        connection = connect_planner_database()
+        try:
+            if active:
+                exists = execute_planner_query(
+                    connection,
+                    "SELECT profile_id FROM planner_profiles WHERE profile_id = ?",
+                    (profile_id,),
+                ).fetchone()
+                if exists is None:
+                    return jsonify(error="Save a profile before becoming active."), 404
+                execute_planner_query(
+                    connection,
+                    """INSERT INTO planner_presence (profile_id, last_seen) VALUES (?, ?)
+                       ON CONFLICT(profile_id) DO UPDATE SET last_seen=excluded.last_seen""",
+                    (profile_id, time.time()),
+                )
+            else:
+                execute_planner_query(
+                    connection,
+                    "DELETE FROM planner_presence WHERE profile_id = ?",
+                    (profile_id,),
+                )
+            connection.commit()
+        finally:
+            connection.close()
+    except Exception:
+        app.logger.exception("Could not update active planner presence")
+        return jsonify(error="Presence could not be updated."), 503
+
+    return jsonify(active=active)
+
+
+@app.get("/manifest.webmanifest")
+def get_app_manifest():
+    response = jsonify(
+        id="/",
+        name="7-Diamond Planner",
+        short_name="7-Diamond",
+        start_url="/",
+        scope="/",
+        display="standalone",
+        orientation="any",
+        background_color="#3156d8",
+        theme_color="#3156d8",
+        categories=["education", "productivity"],
+        icons=[
+            {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}
+        ],
+    )
+    response.mimetype = "application/manifest+json"
+    response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
+@app.get("/icon.svg")
+def get_app_icon():
+    return Response(
+        """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+<rect width="512" height="512" rx="96" fill="#3156d8"/>
+<path d="M256 82 430 256 256 430 82 256Z" fill="#f3cb63"/>
+<path d="M256 157 355 256 256 355 157 256Z" fill="#fff"/>
+</svg>""",
+        mimetype="image/svg+xml",
+    )
+
+
+@app.get("/service-worker.js")
+def get_service_worker():
+    source = """const cacheName = "seven-diamond-shell-v5";
+const appShell = "/";
+
+self.addEventListener("install", event => {
+    event.waitUntil(caches.open(cacheName).then(cache => cache.add(appShell)).then(() => self.skipWaiting()));
+});
+
+self.addEventListener("activate", event => {
+    event.waitUntil(caches.keys().then(keys => Promise.all(
+        keys.filter(key => key.startsWith("seven-diamond-shell-") && key !== cacheName)
+            .map(key => caches.delete(key))
+    )).then(() => self.clients.claim()));
+});
+
+self.addEventListener("fetch", event => {
+    const requestUrl = new URL(event.request.url);
+    if (event.request.method !== "GET" || requestUrl.origin !== self.location.origin || requestUrl.pathname.startsWith("/api/")) return;
+    if (event.request.mode !== "navigate") return;
+
+    event.respondWith(fetch(event.request).then(response => {
+        if (response.ok) caches.open(cacheName).then(cache => cache.put(appShell, response.clone()));
+        return response;
+    }).catch(async () => (await caches.match(appShell)) || new Response("Open the planner while online once to enable offline access.", {
+        status: 503,
+        headers: { "Content-Type": "text/plain; charset=utf-8" }
+    })));
+});"""
+    return Response(
+        source,
+        mimetype="application/javascript",
+        headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"},
+    )
+
+
+@app.route("/")
+def home():
+    return """<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#3156d8">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-title" content="7-Diamond">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="icon" href="/icon.svg" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="/icon.svg">
+    <title>Welcome to 7-Diamond</title>
+    <style>
+        :root {
+            color-scheme: light;
+            font-family: "Avenir Next", "Trebuchet MS", sans-serif;
+            font-synthesis: none;
+            text-rendering: optimizeLegibility;
+            -webkit-font-smoothing: antialiased;
+            --blue: #3156d8;
+            --blue-deep: #142759;
+            --ink: #20243a;
+            --muted: #727387;
+            --line: #e0d5b8;
+            --gold: #d8b15f;
+            --gold-light: #f6e7bc;
+            --ivory: #fffdf7;
+        }
+
+        * { box-sizing: border-box; }
+
+        body {
+            min-height: 100vh;
+            margin: 0;
+            color: white;
+            background: #091437;
+        }
+
+        .page {
+            position: relative;
+            isolation: isolate;
+            display: flex;
+            min-height: 100vh;
+            flex-direction: column;
+            padding: 30px clamp(22px, 6vw, 84px) 24px;
+            background-color: #10245b;
+            background-image:
+                linear-gradient(134deg, transparent 0 23%, rgb(246 231 188 / 10%) 23.1%, transparent 23.35% 70%, rgb(255 255 255 / 6%) 70.1%, transparent 70.35%),
+                linear-gradient(35deg, transparent 0 61%, rgb(8 18 54 / 30%) 61.1%, transparent 61.4%),
+                linear-gradient(28deg, transparent 0 37%, rgb(246 231 188 / 5%) 37.08%, transparent 37.22%),
+                linear-gradient(125deg, #0d1945 0%, #203b82 48%, #102458 100%);
+        }
+
+            .page::before {
+                position: absolute;
+                z-index: 0;
+                inset: 12px;
+                border: 1px solid rgb(246 231 188 / 36%);
+                box-shadow: inset 0 0 0 4px rgb(246 231 188 / 5%), inset 0 0 0 5px rgb(246 231 188 / 14%);
+                pointer-events: none;
+                content: "";
+            }
+
+            .page > * { position: relative; z-index: 1; }
+
+        .topbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            padding-bottom: 16px;
+            border-bottom: 1px solid rgb(216 177 95 / 46%);
+        }
+
+        .brand {
+            display: inline-flex;
+            align-items: center;
+            gap: 11px;
+            color: white;
+            font-size: 13px;
+            font-weight: 700;
+            letter-spacing: 1.6px;
+        }
+
+        .brand-mark {
+            display: grid;
+            width: 42px;
+            height: 42px;
+            place-items: center;
+            border: 1px solid rgb(246 231 188 / 72%);
+            border-radius: 10px;
+            color: var(--gold-light);
+            background: linear-gradient(145deg, rgb(255 255 255 / 14%), rgb(7 19 55 / 18%));
+            box-shadow: inset 0 1px rgb(255 255 255 / 24%), 0 6px 20px rgb(5 12 36 / 22%);
+            font-size: 19px;
+        }
+
+        .brand-gem { display: block; width: 29px; height: 29px; filter: drop-shadow(0 2px 3px rgb(6 15 43 / 28%)); }
+
+        .eyebrow {
+            color: var(--gold-light);
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 1.5px;
+        }
+
+        main {
+            display: grid;
+            flex: 1;
+            align-content: center;
+            justify-items: center;
+            padding: 52px 0;
+        }
+
+        .welcome {
+            margin: 0 0 30px;
+            text-align: center;
+            font-family: Georgia, "Times New Roman", serif;
+            font-size: 46px;
+            font-weight: 600;
+            line-height: 1.1;
+            color: var(--gold-light);
+            text-shadow: 0 4px 24px rgb(5 12 36 / 42%);
+        }
+
+        .hero-jewel {
+            display: block;
+            width: 78px;
+            height: 92px;
+            margin: 0 auto 16px;
+            filter: drop-shadow(0 12px 22px rgb(216 177 95 / 38%));
+            animation: jewel-arrive 700ms cubic-bezier(.18,.72,.26,1) both;
+        }
+
+        @keyframes jewel-arrive {
+            from { opacity: 0; transform: translateY(12px) scale(.92); }
+            to { opacity: 1; transform: translateY(0) scale(1); }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            .hero-jewel { animation: none; }
+        }
+
+        .form-panel {
+            width: min(100%, 900px);
+            margin-inline: auto;
+            position: relative;
+            padding: 38px 40px 40px;
+            border: 1px solid rgb(216 177 95 / 82%);
+            outline: 1px solid rgb(246 231 188 / 27%);
+            outline-offset: 5px;
+            border-radius: 12px;
+            color: var(--ink);
+            background: linear-gradient(145deg, var(--ivory), #f7f0df);
+            box-shadow: 0 30px 90px rgb(4 12 38 / 42%), inset 0 1px white;
+        }
+
+        .form-panel::before {
+            position: absolute;
+            top: 0;
+            right: 40px;
+            left: 40px;
+            height: 2px;
+            background: linear-gradient(90deg, transparent, var(--gold), transparent);
+            content: "";
+        }
+
+        .form-panel::after {
+            position: absolute;
+            top: -9px;
+            left: 50%;
+            width: 17px;
+            height: 17px;
+            transform: translateX(-50%);
+            background: linear-gradient(145deg, #fffdf4 0 22%, #f2d885 22% 48%, #c39948 48% 72%, #fff0bc 72%);
+            clip-path: polygon(50% 0, 100% 40%, 50% 100%, 0 40%);
+            filter: drop-shadow(0 2px 5px rgb(80 55 12 / 28%));
+            content: "";
+        }
+
+        .panel-stud {
+            position: absolute;
+            z-index: 1;
+            width: 13px;
+            height: 13px;
+            background: linear-gradient(135deg, #fff6d9 0 28%, #d8b15f 28% 65%, #a77c34 65%);
+            clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
+            filter: drop-shadow(0 2px 3px rgb(80 55 12 / 28%));
+        }
+
+        .panel-stud--tl { top: 11px; left: 11px; }
+        .panel-stud--tr { top: 11px; right: 11px; }
+        .panel-stud--bl { bottom: 11px; left: 11px; }
+        .panel-stud--br { right: 11px; bottom: 11px; }
+
+        .panel-heading {
+            margin: 0 0 8px;
+            font-family: Georgia, "Times New Roman", serif;
+            font-size: 27px;
+            font-weight: 700;
+            color: var(--blue-deep);
+        }
+
+        .panel-copy {
+            margin: 0 0 26px;
+            color: #686b7d;
+            font-size: 15px;
+            line-height: 1.5;
+        }
+
+        .regal-divider {
+            display: flex;
+            align-items: center;
+            gap: 13px;
+            margin: -8px 0 24px;
+        }
+
+        .regal-divider::before,
+        .regal-divider::after {
+            height: 1px;
+            flex: 1;
+            background: linear-gradient(90deg, transparent, rgb(190 148 63 / 72%));
+            content: "";
+        }
+
+        .regal-divider::after { transform: scaleX(-1); }
+        .regal-divider span { width: 9px; height: 9px; transform: rotate(45deg); border: 1px solid #b68d43; background: linear-gradient(135deg, #fff6d9, #d8b15f); box-shadow: 0 1px 5px rgb(136 93 22 / 22%); }
+
+        .field { margin-bottom: 19px; }
+
+        .field-hint {
+            margin: 7px 0 0;
+            color: var(--muted);
+            font-size: 12px;
+            line-height: 1.45;
+        }
+
+        #welcome-form {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) minmax(132px, auto);
+            align-items: end;
+            gap: 16px;
+        }
+
+        #welcome-form .field { min-width: 0; margin: 0; }
+
+        #welcome-form button {
+            width: auto;
+            min-width: 132px;
+            margin: 0;
+            padding: 0 18px;
+        }
+
+        label {
+            display: block;
+            margin-bottom: 8px;
+            color: var(--blue-deep);
+            font-size: 13px;
+            font-weight: 700;
+            letter-spacing: .25px;
+        }
+
+        input {
+            width: 100%;
+            min-height: 48px;
+            padding: 0 13px;
+            border: 1px solid #d5c79f;
+            border-radius: 6px;
+            outline: none;
+            color: var(--ink);
+            background: #fffefa;
+            font: inherit;
+            font-size: 14px;
+            transition: border-color 140ms ease, box-shadow 140ms ease;
+        }
+
+        input::placeholder { color: #9aa2b7; }
+
+        input:focus {
+            border-color: var(--gold);
+            box-shadow: 0 0 0 3px rgb(216 177 95 / 19%);
+        }
+
+        select {
+            width: 100%;
+            min-height: 48px;
+            padding: 0 10px;
+            border: 1px solid #d5c79f;
+            border-radius: 6px;
+            color: var(--ink);
+            background: #fffefa;
+            font: inherit;
+        }
+
+        button {
+            width: 100%;
+            min-height: 49px;
+            margin-top: 3px;
+            border: 1px solid #b28d48;
+            border-radius: 6px;
+            color: #17244a;
+            background: linear-gradient(135deg, #f6e5b7, #d8b15f);
+            font: inherit;
+            font-size: 14px;
+            font-weight: 700;
+            cursor: pointer;
+            box-shadow: inset 0 1px rgb(255 255 255 / 74%), 0 5px 14px rgb(35 38 55 / 12%);
+            transition: filter 150ms ease, transform 150ms ease, box-shadow 150ms ease;
+        }
+
+        button:hover { filter: brightness(1.04); box-shadow: inset 0 1px rgb(255 255 255 / 82%), 0 7px 18px rgb(35 38 55 / 16%); }
+        button:active { transform: translateY(1px); }
+        button:focus-visible { outline: 3px solid var(--gold); outline-offset: 3px; }
+
+        .status {
+            min-height: 20px;
+            margin: 14px 0 0;
+            color: var(--gold-light);
+            font-size: 13px;
+            text-align: center;
+        }
+
+        .welcome-view { width: 100%; }
+        .welcome-view[hidden], .schedule-view[hidden] { display: none; }
+
+        .page.is-planning main {
+            display: block;
+            flex: 1;
+            padding: 30px 0 42px;
+        }
+
+        .schedule-view {
+            width: min(100%, 1080px);
+            margin: 0 auto;
+        }
+
+        .planner-title {
+            display: flex;
+            align-items: end;
+            justify-content: space-between;
+            gap: 24px;
+            margin-bottom: 20px;
+        }
+
+        .section-kicker {
+            margin: 0 0 7px;
+            color: var(--gold-light);
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 1.6px;
+        }
+
+        .planner-heading {
+            margin: 0;
+            font-family: Georgia, "Times New Roman", serif;
+            font-size: 38px;
+            font-weight: 600;
+            line-height: 1.1;
+            color: #fff9e8;
+            text-shadow: 0 4px 22px rgb(5 12 36 / 38%);
+        }
+
+        .planner-greeting {
+            margin: 8px 0 0;
+            color: rgb(255 249 232 / 78%);
+            font-size: 14px;
+        }
+
+        .workspace-tabs {
+            display: flex;
+            align-items: stretch;
+            border-bottom: 1px solid rgb(246 231 188 / 46%);
+        }
+
+        .planner-actions { display: flex; align-items: center; gap: 12px; }
+
+        .workspace-tab {
+            width: auto;
+            min-height: 42px;
+            margin: 0;
+            padding: 0 15px;
+            border-bottom: 2px solid transparent;
+            border-radius: 0;
+            color: rgb(255 249 232 / 78%);
+            background: transparent;
+            font-size: 13px;
+            letter-spacing: .35px;
+        }
+
+        .workspace-tab[aria-selected="true"] { border-bottom-color: var(--gold-light); color: var(--gold-light); }
+        .workspace-tab:hover { background: rgb(255 255 255 / 8%); color: white; }
+
+        .settings-button {
+            width: auto;
+            min-height: 40px;
+            margin: 0;
+            padding: 0 13px;
+            border: 1px solid rgb(246 231 188 / 55%);
+            border-radius: 5px;
+            color: var(--gold-light);
+            background: transparent;
+            font-size: 13px;
+            letter-spacing: .4px;
+        }
+
+        .settings-button:hover { background: rgb(246 231 188 / 12%); }
+
+        .presence-strip {
+            display: flex;
+            min-height: 48px;
+            align-items: center;
+            gap: 13px;
+            margin: 0 0 14px;
+            padding: 8px 13px;
+            border: 1px solid rgb(216 177 95 / 48%);
+            border-radius: 8px;
+            color: white;
+            background: linear-gradient(110deg, rgb(255 255 255 / 7%), rgb(12 27 73 / 24%));
+        }
+
+        .presence-count { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 8px; margin: 0; font-size: 12px; }
+        .presence-dot { width: 8px; height: 8px; border-radius: 50%; background: #8ee0a1; box-shadow: 0 0 0 3px rgb(142 224 161 / 18%); }
+        .presence-users { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 7px; margin: 0; padding: 0; list-style: none; }
+        .presence-user { display: inline-flex; min-height: 30px; align-items: center; gap: 6px; padding: 3px 9px 3px 4px; border-radius: 20px; background: rgb(255 255 255 / 13%); font-size: 12px; }
+        .presence-avatar { display: grid; width: 23px; height: 23px; flex: 0 0 23px; place-items: center; overflow: hidden; clip-path: polygon(50% 0, 83% 13%, 100% 40%, 87% 78%, 50% 100%, 13% 78%, 0 40%, 17% 13%); color: var(--ink); background: var(--gold); font-size: 9px; font-weight: 700; }
+        .presence-avatar img { width: 100%; height: 100%; object-fit: cover; }
+
+        .profile-panel[hidden] { display: none; }
+        .profile-panel { padding: 28px 30px 34px; border-top: 1px solid var(--line); color: var(--ink); background: linear-gradient(145deg, var(--ivory), #f8f1e3); }
+        .profile-panel h2 { margin: 0; color: var(--blue-deep); font-family: Georgia, "Times New Roman", serif; font-size: 24px; }
+        .profile-intro { margin: 6px 0 22px; color: var(--muted); font-size: 13px; }
+        .profile-form { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 28px; align-items: start; }
+        .profile-photo-column { display: grid; justify-items: center; gap: 13px; }
+        .profile-photo-avatar { display: grid; width: 138px; aspect-ratio: 1; place-items: center; overflow: hidden; clip-path: polygon(50% 0, 82% 9%, 100% 35%, 92% 73%, 50% 100%, 8% 73%, 0 35%, 18% 9%); color: var(--blue-deep); background: linear-gradient(145deg, #fff8df, #e6d2a0); font-size: 30px; font-weight: 700; filter: drop-shadow(0 8px 13px rgb(67 48 11 / 18%)); }
+        .profile-photo-avatar img { width: 100%; height: 100%; object-fit: cover; }
+        .profile-photo-column input[type="file"] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+        .upload-photo { display: inline-flex; min-height: 36px; align-items: center; padding: 0 12px; border: 1px solid #c7a85d; border-radius: 5px; color: var(--blue-deep); background: #fffaf0; font-size: 12px; font-weight: 700; cursor: pointer; }
+        .upload-photo:hover { background: #f6e7bc; }
+        .profile-fields { display: grid; gap: 15px; }
+        .profile-fields .field { margin: 0; }
+        .profile-fields textarea { width: 100%; min-height: 96px; resize: vertical; padding: 11px 13px; border: 1px solid var(--line); border-radius: 5px; color: var(--ink); background: white; font: inherit; font-size: 14px; }
+        .profile-save-row { display: flex; align-items: center; gap: 14px; }
+        .profile-save-row .add-button { min-height: 42px; }
+        .profile-status { min-height: 18px; margin: 0; color: var(--muted); font-size: 12px; }
+
+        .settings-dialog { width: min(100% - 28px, 440px); padding: 27px; border: 1px solid #c7a85d; border-top: 3px solid var(--gold); border-radius: 9px; color: var(--ink); background: linear-gradient(145deg, var(--ivory), #f6efdf); box-shadow: 0 30px 90px rgb(4 12 38 / 42%); }
+        .settings-dialog::backdrop { background: rgb(8 17 47 / 70%); backdrop-filter: blur(3px); }
+        .settings-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
+        .settings-heading h2 { margin: 0; color: var(--blue-deep); font-family: Georgia, "Times New Roman", serif; font-size: 24px; }
+        .setting-row { display: flex; align-items: flex-start; gap: 10px; margin: 0 0 20px; }
+        .setting-row input { width: 18px; height: 18px; min-height: 0; flex: 0 0 18px; margin: 1px 0 0; accent-color: var(--blue); }
+        .setting-row small { display: block; margin-top: 5px; color: var(--muted); font-size: 12px; line-height: 1.4; }
+        .dialog-done { width: 100%; margin: 0; }
+
+        .planner-board {
+            position: relative;
+            overflow: hidden;
+            border: 1px solid rgb(216 177 95 / 76%);
+            border-top: 3px solid var(--gold);
+            border-radius: 9px;
+            outline: 1px solid rgb(246 231 188 / 24%);
+            outline-offset: 5px;
+            color: var(--ink);
+            background: var(--ivory);
+            box-shadow: 0 25px 75px rgb(4 12 38 / 36%), inset 0 1px white;
+        }
+
+        .day-tabs {
+            display: grid;
+            grid-template-columns: repeat(5, minmax(0, 1fr));
+            gap: 8px;
+            padding: 18px 22px 16px;
+            border-bottom: 1px solid #e4dac2;
+            background: linear-gradient(110deg, #fffdf7, #f8f1e1);
+        }
+
+        .day-tab {
+            display: grid;
+            width: 100%;
+            min-height: 58px;
+            justify-items: start;
+            gap: 3px;
+            margin: 0;
+            padding: 9px 12px;
+            border: 1px solid #e7dfcf;
+            border-radius: 5px;
+            color: #676a7a;
+            background: linear-gradient(145deg, #fffefa, #f2ecdf);
+            text-align: left;
+        }
+
+        .day-tab:hover { border-color: var(--gold); color: var(--blue-deep); background: #fff8e6; }
+        .day-tab[aria-selected="true"] {
+            border-color: #b38c42;
+            color: #19244c;
+            background: linear-gradient(145deg, #f6e7bc, #d8b15f);
+            box-shadow: inset 0 1px rgb(255 255 255 / 70%), 0 3px 9px rgb(84 61 18 / 13%);
+        }
+
+        .day-short { font-size: 10px; font-weight: 700; }
+        .day-full { font-size: 14px; }
+
+        .day-summary {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            padding: 20px 26px;
+            background: linear-gradient(105deg, #fffef9, #faf4e8);
+        }
+
+        .day-summary h2 { margin: 0; color: var(--blue-deep); font-family: Georgia, "Times New Roman", serif; font-size: 22px; }
+        .day-summary p { margin: 5px 0 0; color: var(--muted); font-size: 13px; }
+        .day-count { white-space: nowrap; }
+
+        .planner-columns {
+            display: grid;
+            grid-template-columns: minmax(0, 1.15fr) minmax(0, .85fr);
+            border-top: 1px solid var(--line);
+        }
+
+        .planner-section { min-width: 0; padding: 24px 26px 28px; background: linear-gradient(165deg, #fffefa, #fbf7ee); }
+        .planner-section + .planner-section { border-left: 1px solid var(--line); }
+
+        .section-title-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            margin-bottom: 18px;
+        }
+
+        .section-title-row h3 { margin: 0; color: var(--blue-deep); font-family: Georgia, "Times New Roman", serif; font-size: 19px; }
+        .section-title-row p { margin: 5px 0 0; color: var(--muted); font-size: 12px; }
+        .section-number { color: var(--muted); font-size: 12px; }
+
+        .add-form {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) 116px auto;
+            align-items: end;
+            gap: 10px;
+            margin-bottom: 17px;
+        }
+
+        .add-field { min-width: 0; }
+        .add-field label { margin-bottom: 6px; font-size: 12px; }
+        .add-field input { min-height: 42px; padding: 0 10px; font-size: 13px; }
+
+        .add-button {
+            width: auto;
+            min-width: 78px;
+            min-height: 42px;
+            margin: 0;
+            padding: 0 13px;
+            white-space: nowrap;
+        }
+
+        .entry-list { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
+
+        .entry-item {
+            display: flex;
+            min-height: 62px;
+            align-items: center;
+            gap: 12px;
+            padding: 10px 0;
+            border-top: 1px solid #edf0f6;
+        }
+
+        .entry-time {
+            flex: 0 0 74px;
+            color: var(--blue-deep);
+            font-size: 12px;
+            font-weight: 700;
+        }
+
+        .entry-copy { min-width: 0; flex: 1; }
+        .entry-copy strong { display: block; overflow-wrap: anywhere; font-size: 13px; }
+        .entry-copy.is-complete strong { color: #8b93a9; text-decoration: line-through; }
+
+        .entry-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 4px; }
+
+        .quiet-button {
+            width: auto;
+            min-height: 32px;
+            margin: 0;
+            padding: 0 8px;
+            color: var(--blue-deep);
+            background: transparent;
+            font-size: 12px;
+        }
+
+        .quiet-button:hover { color: var(--ink); background: #edf1ff; }
+        .quiet-button.remove { color: #a34646; }
+        .quiet-button.remove:hover { background: #fff0f0; }
+
+        .task-check {
+            width: 18px;
+            height: 18px;
+            flex: 0 0 18px;
+            min-height: 0;
+            margin: 0;
+            accent-color: var(--blue);
+        }
+
+        .empty-state {
+            padding: 16px 0 4px;
+            color: var(--muted);
+            font-size: 13px;
+        }
+
+        .inline-editor {
+            display: grid;
+            width: 100%;
+            grid-template-columns: minmax(0, 1fr) 112px auto auto;
+            align-items: end;
+            gap: 7px;
+        }
+
+        .inline-editor input { min-height: 36px; padding: 0 8px; font-size: 12px; }
+        .inline-editor .quiet-button { min-height: 36px; }
+        .schedule-add-form { grid-template-columns: minmax(0, 1fr) 116px minmax(150px, auto) auto; }
+        .schedule-image-field input { min-height: 42px; padding: 8px; font-size: 11px; }
+        .schedule-image-preview { max-width: 100%; max-height: 110px; margin-top: 7px; border-radius: 5px; object-fit: contain; }
+        .event-image { display: block; max-width: min(100%, 300px); max-height: 190px; margin-top: 8px; border: 1px solid var(--line); border-radius: 6px; object-fit: contain; }
+        .admin-dialog { width: min(620px, calc(100% - 28px)); max-height: min(85vh, 760px); overflow: auto; padding: 24px; border: 1px solid var(--gold); border-radius: 10px; color: var(--ink); background: linear-gradient(145deg, var(--ivory), #f8f1e3); box-shadow: 0 25px 75px rgb(4 12 38 / 45%); }
+        .admin-dialog::backdrop { background: rgb(5 12 36 / 70%); backdrop-filter: blur(3px); }
+        .admin-login-form { display: grid; gap: 12px; }
+        .admin-score-form { display: grid; grid-template-columns: minmax(0, 1fr) 110px 110px; align-items: end; gap: 10px; margin: 20px 0; }
+        .admin-score-form .field { margin: 0; }
+        .admin-score-form .field:last-of-type { grid-column: 1 / -1; }
+        .admin-score-list { max-height: 230px; overflow: auto; margin: 0; padding: 0; list-style: none; }
+        .admin-score-list li { display: flex; justify-content: space-between; gap: 12px; padding: 9px 0; border-top: 1px solid var(--line); }
+        .admin-score-events { max-height: 220px; overflow: auto; margin: 10px 0 0; padding: 0; list-style: none; }
+        .admin-score-events li { padding: 8px 0; border-top: 1px solid var(--line); font-size: 12px; }
+        .admin-score-events small { display: block; margin-top: 3px; color: var(--muted); }
+        .score-positive { color: #287044; font-weight: 700; }
+        .score-negative { color: #a34646; font-weight: 700; }
+        .admin-status { min-height: 20px; margin: 12px 0 0; color: var(--muted); font-size: 13px; }
+        .admin-person-form { display: grid; grid-template-columns: minmax(0, 1fr) 150px auto; align-items: end; gap: 10px; margin: 20px 0 12px; }
+        .admin-person-form .field { margin: 0; }
+        .admin-roster { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+        .admin-roster li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 0; border-top: 1px solid var(--line); }
+        .admin-roster-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+        .access-code-result { margin: 12px 0; padding: 13px; border: 1px solid var(--gold); border-radius: 6px; background: #fff8e6; overflow-wrap: anywhere; }
+        .access-code-result code { font-weight: 700; user-select: all; }
+        .personal-score { margin: 15px 0; padding: 20px; border: 1px solid var(--gold); border-radius: 8px; color: var(--blue-deep); background: linear-gradient(145deg, #fffdf7, #f8f1e3); text-align: center; }
+        .personal-score strong { display: block; margin-top: 8px; font-size: 34px; }
+        .install-help { margin: 12px 0; padding-left: 22px; color: var(--muted); line-height: 1.7; }
+        .install-help[hidden] { display: none; }
+        .dialog-copy { margin: 8px 0 18px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+
+        @media (max-width: 1000px) {
+            .page.is-planning { padding-right: 20px; padding-left: 20px; }
+            .planner-columns { grid-template-columns: 1fr; }
+            .planner-section + .planner-section { border-top: 1px solid var(--line); border-left: 0; }
+        }
+
+        @media (max-width: 480px) {
+            .page.is-planning { padding: 22px 14px 20px; }
+            .page.is-planning main { padding: 26px 0 30px; }
+            .planner-title { align-items: start; flex-direction: column; gap: 16px; }
+            .planner-heading { font-size: 34px; }
+            .workspace-tabs { width: 100%; }
+            .day-tabs { gap: 4px; padding: 12px 10px; }
+            .day-tab { min-height: 55px; justify-items: center; padding: 7px 2px; }
+            .day-full { font-size: 11px; }
+            .day-summary { align-items: start; padding: 17px 16px; }
+            .day-count { max-width: 115px; text-align: right; white-space: normal; }
+            .planner-section { padding: 20px 16px 23px; }
+            .add-form { grid-template-columns: minmax(0, 1fr) 98px; }
+            .add-button { grid-column: 1 / -1; width: 100%; }
+            .entry-time { flex-basis: 66px; }
+            .entry-item { gap: 8px; }
+            .entry-actions { gap: 0; }
+            .quiet-button { padding: 0 6px; }
+            .inline-editor { grid-template-columns: minmax(0, 1fr) 94px; }
+            .inline-editor .quiet-button { width: 100%; }
+            .planner-actions { width: 100%; justify-content: space-between; }
+            .presence-strip { align-items: start; flex-direction: column; gap: 8px; }
+            .profile-panel { padding: 20px 16px 23px; }
+            .profile-form { grid-template-columns: 1fr; }
+            .profile-photo-column { justify-items: start; }
+            .profile-photo-avatar { width: 120px; }
+            .admin-dialog { padding: 19px; }
+            .admin-score-form { grid-template-columns: minmax(0, 1fr) 90px; }
+            .admin-score-form .field:nth-child(2) { grid-column: 1; }
+            .admin-score-form .field:nth-child(3) { grid-column: 2; }
+            .admin-person-form { grid-template-columns: minmax(0, 1fr) 120px; }
+            .admin-person-form button { grid-column: 1 / -1; width: 100%; }
+        }
+
+        @media (max-width: 760px) {
+            .schedule-add-form { grid-template-columns: minmax(0, 1fr) 116px; }
+            .schedule-add-form .schedule-image-field,
+            .schedule-add-form .add-button { grid-column: 1 / -1; width: 100%; }
+        }
+
+        footer {
+            padding-top: 13px;
+            border-top: 1px solid rgb(216 177 95 / 30%);
+            color: rgb(246 231 188 / 78%);
+            font-size: 12px;
+            letter-spacing: .35px;
+            text-align: center;
+        }
+
+        @media (max-width: 480px) {
+            .page { padding: 22px 18px 20px; }
+            .page::before { inset: 7px; }
+            .eyebrow { max-width: 125px; text-align: right; }
+            main { padding: 42px 0; }
+            .welcome { margin-bottom: 24px; }
+            .form-panel { padding: 27px 22px; }
+        }
+
+        @media (max-width: 720px) {
+            #welcome-form { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+            #welcome-form button { width: 100%; }
+        }
+        @media (min-width: 481px) and (max-width: 760px) {
+            .profile-form { grid-template-columns: 160px minmax(0, 1fr); gap: 18px; }
+        }
+    </style>
+</head>
+<body>
+    <div class="page">
+        <header class="topbar">
+            <div class="brand"><span class="brand-mark" aria-hidden="true"><svg class="brand-gem" viewBox="0 0 48 48"><path d="M9 5h30l7 11-22 28L2 16Z" fill="#f3cb63"/><path d="M9 5 16 16 24 44 2 16Z" fill="#fff0bc"/><path d="M39 5 32 16 24 44 46 16Z" fill="#d8ad42"/><path d="M9 5 16 16h16l7-11Z" fill="#fff"/></svg></span>7-DIAMOND</div>
+            <span class="eyebrow">YOUR TEAM STARTS HERE</span>
+        </header>
+        <main>
+            <section class="welcome-view" id="welcome-view">
+                <div class="hero-jewel" aria-hidden="true">
+                    <svg viewBox="0 0 100 118" width="100%" height="100%" focusable="false">
+                        <path d="M22 6h56l18 31-46 75L4 37Z" fill="#d8b15f" stroke="#fff0bc" stroke-width="3" stroke-linejoin="round"/>
+                        <path d="M22 6 38 37H4Z" fill="#fff7dc"/>
+                        <path d="M22 6 38 37 50 112 4 37Z" fill="#5b88d7"/>
+                        <path d="M78 6 62 37 50 112 96 37Z" fill="#244987"/>
+                        <path d="M38 37h24l-12 75Z" fill="#18346e"/>
+                        <path d="M38 37h24l-12 18Z" fill="#8eace9"/>
+                        <path d="M78 6 62 37h34Z" fill="#f9e8b8"/>
+                        <path d="M4 37h92" fill="none" stroke="#fff2c8" stroke-opacity=".9" stroke-width="2"/>
+                    </svg>
+                </div>
+                <h1 class="welcome">Welcome to 7-Diamond!</h1>
+                <div class="form-panel">
+                    <span class="panel-stud panel-stud--tl" aria-hidden="true"></span>
+                    <span class="panel-stud panel-stud--tr" aria-hidden="true"></span>
+                    <span class="panel-stud panel-stud--bl" aria-hidden="true"></span>
+                    <span class="panel-stud panel-stud--br" aria-hidden="true"></span>
+                    <h2 class="panel-heading" id="form-title">Let’s get acquainted</h2>
+                    <p class="panel-copy">Enter your details to get started.</p>
+                    <div class="regal-divider" aria-hidden="true"><span></span></div>
+                    <form id="welcome-form">
+                        <div class="field">
+                            <label for="full-name">Your name</label>
+                            <input id="full-name" name="full_name" type="text" autocomplete="name" placeholder="Hazel Valencia" maxlength="60" required>
+                        </div>
+                        <button type="submit">Continue</button>
+                    </form>
+                </div>
+            </section>
+
+            <section class="schedule-view" id="schedule-view" aria-labelledby="planner-heading" hidden>
+                <div class="planner-title">
+                    <div>
+                        <p class="section-kicker">WEEKDAY PLANNER</p>
+                        <h1 class="planner-heading" id="planner-heading" tabindex="-1">Your schedule</h1>
+                        <p class="planner-greeting" id="planner-greeting"></p>
+                    </div>
+                    <div class="planner-actions">
+                        <nav class="workspace-tabs" role="tablist" aria-label="Planner views">
+                            <button class="workspace-tab" id="schedule-tab" type="button" role="tab" aria-selected="true" aria-controls="schedule-panel">Schedule</button>
+                            <button class="workspace-tab" id="profile-tab" type="button" role="tab" aria-selected="false" aria-controls="profile-panel">Profile</button>
+                        </nav>
+                        <button class="settings-button" id="my-points-button" type="button">My points</button>
+                        <button class="settings-button" id="install-button" type="button">Install app</button>
+                        <button class="settings-button" id="admin-button" type="button">Admin</button>
+                        <button class="settings-button" id="settings-button" type="button">Settings</button>
+                    </div>
+                </div>
+
+                <section class="presence-strip" aria-label="People using the planner">
+                    <p class="presence-count"><span class="presence-dot" aria-hidden="true"></span><strong id="online-count">0 online</strong></p>
+                    <ul class="presence-users" id="online-users" aria-live="polite"></ul>
+                </section>
+
+                <div class="planner-board">
+                    <div id="schedule-panel" role="tabpanel" aria-labelledby="schedule-tab">
+                    <div class="day-tabs" role="tablist" aria-label="Choose a weekday">
+                        <button class="day-tab" type="button" role="tab" aria-selected="true" data-day="Monday"><span class="day-short">MON</span><span class="day-full">Monday</span></button>
+                        <button class="day-tab" type="button" role="tab" aria-selected="false" data-day="Tuesday"><span class="day-short">TUE</span><span class="day-full">Tuesday</span></button>
+                        <button class="day-tab" type="button" role="tab" aria-selected="false" data-day="Wednesday"><span class="day-short">WED</span><span class="day-full">Wednesday</span></button>
+                        <button class="day-tab" type="button" role="tab" aria-selected="false" data-day="Thursday"><span class="day-short">THU</span><span class="day-full">Thursday</span></button>
+                        <button class="day-tab" type="button" role="tab" aria-selected="false" data-day="Friday"><span class="day-short">FRI</span><span class="day-full">Friday</span></button>
+                    </div>
+
+                    <div class="day-summary">
+                        <div>
+                            <h2 id="selected-day-heading">Monday</h2>
+                            <p>Plan your schedule and tasks for this day.</p>
+                        </div>
+                        <p class="day-count" id="day-count" aria-live="polite"></p>
+                    </div>
+
+                    <div class="planner-columns">
+                        <section class="planner-section" aria-labelledby="schedule-section-title">
+                            <div class="section-title-row">
+                                <div><h3 id="schedule-section-title">Schedule</h3><p>Add timed events to your day.</p></div>
+                                <span class="section-number" id="schedule-count"></span>
+                            </div>
+                            <form class="add-form schedule-add-form" id="schedule-form">
+                                <div class="add-field">
+                                    <label for="schedule-title">Event</label>
+                                    <input id="schedule-title" name="title" type="text" maxlength="90" placeholder="Team check-in" required>
+                                </div>
+                                <div class="add-field">
+                                    <label for="schedule-time">Time</label>
+                                    <input id="schedule-time" name="time" type="time" required>
+                                </div>
+                                <div class="add-field schedule-image-field">
+                                    <label for="schedule-image">Image (optional)</label>
+                                    <input id="schedule-image" name="image" type="file" accept="image/*">
+                                    <img class="schedule-image-preview" id="schedule-image-preview" alt="Selected schedule image preview" hidden>
+                                </div>
+                                <button class="add-button" type="submit">+ Add</button>
+                            </form>
+                            <ol class="entry-list" id="schedule-list" aria-label="Scheduled events"></ol>
+                        </section>
+
+                        <section class="planner-section" aria-labelledby="tasks-section-title">
+                            <div class="section-title-row">
+                                <div><h3 id="tasks-section-title">To-do list</h3><p>Keep track of timed tasks.</p></div>
+                                <span class="section-number" id="tasks-count"></span>
+                            </div>
+                            <form class="add-form" id="task-form">
+                                <div class="add-field">
+                                    <label for="task-title">Task</label>
+                                    <input id="task-title" name="title" type="text" maxlength="90" placeholder="Send the project notes" required>
+                                </div>
+                                <div class="add-field">
+                                    <label for="task-time">Time</label>
+                                    <input id="task-time" name="time" type="time" required>
+                                </div>
+                                <button class="add-button" type="submit">+ Add</button>
+                            </form>
+                            <ul class="entry-list" id="task-list" aria-label="To-do items"></ul>
+                        </section>
+                    </div>
+                    </div>
+                    <section class="profile-panel" id="profile-panel" role="tabpanel" aria-labelledby="profile-tab" hidden>
+                        <h2 id="profile-heading">Profile</h2>
+                        <p class="profile-intro">Your username and picture are visible to people using this planner link.</p>
+                        <form class="profile-form" id="profile-form">
+                            <div class="profile-photo-column">
+                                <div class="profile-photo-avatar">
+                                    <img id="profile-photo-preview" alt="" hidden>
+                                    <span id="profile-initials">7D</span>
+                                </div>
+                                <label class="upload-photo" for="profile-photo-input">Choose photo</label>
+                                <input id="profile-photo-input" type="file" accept="image/jpeg,image/png,image/webp">
+                            </div>
+                            <div class="profile-fields">
+                                <div class="field">
+                                    <label for="profile-username">Username</label>
+                                    <input id="profile-username" name="username" type="text" autocomplete="nickname" minlength="2" maxlength="24" pattern="[A-Za-z0-9_.\\-]{2,24}" required>
+                                    <p class="field-hint">2-24 letters, numbers, dots, dashes, or underscores.</p>
+                                </div>
+                                <div class="field">
+                                    <label for="profile-bio">About</label>
+                                    <textarea id="profile-bio" name="bio" maxlength="160" placeholder="A short introduction"></textarea>
+                                </div>
+                                <div class="profile-save-row">
+                                    <button class="add-button" type="submit">Save profile</button>
+                                    <p class="profile-status" id="profile-status" role="status" aria-live="polite"></p>
+                                </div>
+                            </div>
+                        </form>
+                    </section>
+                </div>
+                <p class="status" id="planner-status" role="status" aria-live="polite">Connecting to the shared schedule...</p>
+            </section>
+        </main>
+        <dialog class="settings-dialog" id="settings-dialog" aria-labelledby="settings-heading">
+            <div class="settings-heading">
+                <h2 id="settings-heading">Settings</h2>
+                <button class="quiet-button" id="settings-close" type="button">Close</button>
+            </div>
+            <label class="setting-row" for="show-active">
+                <input id="show-active" type="checkbox" checked>
+                <span><strong>Show me in the online list</strong><small>Your profile is visible while this browser is active. Inactive sessions disappear after about a minute.</small></span>
+            </label>
+            <button class="dialog-done" id="settings-done" type="button">Done</button>
+        </dialog>
+        <dialog class="admin-dialog" id="admin-dialog" aria-labelledby="admin-heading">
+            <div class="settings-heading">
+                <h2 id="admin-heading">Admin panel</h2>
+                <button class="quiet-button" id="admin-close" type="button">Close</button>
+            </div>
+            <form class="admin-login-form" id="admin-login-form">
+                <p class="profile-intro">Enter the admin passcode to manage the private kindness scoreboard.</p>
+                <div class="field">
+                    <label for="admin-passcode">Passcode</label>
+                    <input id="admin-passcode" name="passcode" type="password" autocomplete="current-password" required>
+                </div>
+                <button class="add-button" type="submit">Unlock admin panel</button>
+            </form>
+            <section id="admin-scoreboard" hidden>
+                <div class="settings-heading">
+                    <h3>Kindness scoreboard</h3>
+                    <button class="quiet-button" id="admin-logout" type="button">Log out</button>
+                </div>
+                <form class="admin-score-form" id="admin-score-form">
+                    <div class="field">
+                        <label for="score-person">Person</label>
+                        <select id="score-person" name="personKey" required></select>
+                    </div>
+                    <div class="field">
+                        <label for="score-points">Points</label>
+                        <input id="score-points" name="points" type="number" min="1" max="100" value="1" required>
+                    </div>
+                    <div class="field">
+                        <label for="score-direction">Adjust</label>
+                        <select id="score-direction" name="direction">
+                            <option value="1">Add</option>
+                            <option value="-1">Subtract</option>
+                        </select>
+                    </div>
+                    <div class="field">
+                        <label for="score-reason">Note (optional)</label>
+                        <input id="score-reason" name="reason" maxlength="200" placeholder="What happened?">
+                    </div>
+                    <button class="add-button" type="submit">Record points</button>
+                </form>
+                <h3>Scores</h3>
+                <ol class="admin-score-list" id="admin-score-list"></ol>
+                <h3>Recent point changes</h3>
+                <ol class="admin-score-events" id="admin-score-events"></ol>
+                <h3>Access roster</h3>
+                <p class="dialog-copy">Only people on this list can sign in. Share each generated code privately; it is shown only once.</p>
+                <form class="admin-person-form" id="admin-person-form">
+                    <div class="field">
+                        <label for="new-person-name">Name</label>
+                        <input id="new-person-name" name="displayName" maxlength="60" required>
+                    </div>
+                    <div class="field">
+                        <label for="new-person-admin">Access level</label>
+                        <select id="new-person-admin" name="isAdmin">
+                            <option value="false">Member</option>
+                            <option value="true">Admin</option>
+                        </select>
+                    </div>
+                    <button class="add-button" type="submit">Add person</button>
+                </form>
+                <div class="access-code-result" id="access-code-result" hidden></div>
+                <ul class="admin-roster" id="admin-roster"></ul>
+            </section>
+            <p class="admin-status" id="admin-status" role="status" aria-live="polite"></p>
+        </dialog>
+        <dialog class="admin-dialog" id="my-points-dialog" aria-labelledby="my-points-heading">
+            <div class="settings-heading">
+                <h2 id="my-points-heading">My points</h2>
+                <button class="quiet-button" id="my-points-close" type="button">Close</button>
+            </div>
+            <p class="dialog-copy">Sign in with the private access code given to you. Only your own total is shown here.</p>
+            <form class="admin-login-form" id="my-points-login-form">
+                <div class="field">
+                    <label for="my-points-code">Your access code</label>
+                    <input id="my-points-code" name="accessCode" type="password" autocomplete="current-password" required>
+                </div>
+                <button class="add-button" type="submit">Show my points</button>
+            </form>
+            <div class="personal-score" id="personal-score" hidden></div>
+            <button class="quiet-button" id="my-points-logout" type="button" hidden>Sign out</button>
+            <p class="admin-status" id="my-points-status" role="status" aria-live="polite"></p>
+        </dialog>
+        <dialog class="admin-dialog" id="install-dialog" aria-labelledby="install-heading">
+            <div class="settings-heading">
+                <h2 id="install-heading">Install 7-Diamond</h2>
+                <button class="quiet-button" id="install-close" type="button">Close</button>
+            </div>
+            <p class="dialog-copy">Install this app for quick access. Open it online once first; the planner shell and saved schedule are then available offline on this device. Offline changes sync when you reconnect.</p>
+            <button class="dialog-done" id="install-confirm" type="button" hidden>Install app</button>
+            <ol class="install-help" id="install-help">
+                <li><strong>Android / Chrome:</strong> use the browser menu, then choose “Install app” or “Add to Home screen”.</li>
+                <li><strong>iPhone / iPad:</strong> in Safari, tap Share, then “Add to Home Screen”.</li>
+                <li><strong>Computer:</strong> in Chrome or Edge, use the install icon in the address bar or the browser menu.</li>
+            </ol>
+        </dialog>
+        <footer>Anyone with this link can view and edit the schedule; the admin panel requires a passcode.</footer>
+    </div>
+    <script>
+        const weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
+        const storageKey = "seven-diamond-planner-v1";
+        const changeQueueKey = `${storageKey}-pending`;
+        const profileStorageKey = "seven-diamond-profile-v1";
+        const profileIdStorageKey = "seven-diamond-profile-id";
+        const presencePreferenceKey = "seven-diamond-show-active";
+        const page = document.querySelector(".page");
+        const welcomeView = document.getElementById("welcome-view");
+        const scheduleView = document.getElementById("schedule-view");
+        const schedulePanel = document.getElementById("schedule-panel");
+        const profilePanel = document.getElementById("profile-panel");
+        const plannerStatus = document.getElementById("planner-status");
+        const profileStatus = document.getElementById("profile-status");
+        const fullName = document.getElementById("full-name");
+        const settingsDialog = document.getElementById("settings-dialog");
+        const adminDialog = document.getElementById("admin-dialog");
+        const adminLoginForm = document.getElementById("admin-login-form");
+        const adminScoreboard = document.getElementById("admin-scoreboard");
+        const myPointsDialog = document.getElementById("my-points-dialog");
+        const myPointsLoginForm = document.getElementById("my-points-login-form");
+        const installDialog = document.getElementById("install-dialog");
+        const showActiveCheckbox = document.getElementById("show-active");
+        let selectedDay = "Monday";
+        let editingEntry = null;
+        let transitionRunning = false;
+        let scheduleImageData = "";
+        let adminPeople = [];
+        let deferredInstallPrompt = null;
+
+
+        function emptyPlanner() {
+            return Object.fromEntries(weekdays.map((day) => [day, { schedule: [], tasks: [] }]));
+        }
+
+        function loadLegacyPlanner() {
+            try {
+                const saved = JSON.parse(localStorage.getItem(storageKey) || "{}");
+                return Object.fromEntries(weekdays.map((day) => [day, {
+                    schedule: Array.isArray(saved[day]?.schedule) ? saved[day].schedule : [],
+                    tasks: Array.isArray(saved[day]?.tasks) ? saved[day].tasks : []
+                }]));
+            } catch {
+                return emptyPlanner();
+            }
+        }
+
+        const legacyPlanner = loadLegacyPlanner();
+        let planner = loadLegacyPlanner();
+        let plannerRevision = -1;
+        let latestRefreshRequest = 0;
+        let migrationRunning = false;
+        let flushingChanges = false;
+
+        function hasPlannerEntries(state) {
+            return weekdays.some((day) => state[day].schedule.length || state[day].tasks.length);
+        }
+
+        function loadPendingChanges() {
+            try {
+                const changes = JSON.parse(localStorage.getItem(changeQueueKey) || "[]");
+                return Array.isArray(changes) ? changes : [];
+            } catch {
+                return [];
+            }
+        }
+
+        function savePlannerCache() {
+            try {
+                localStorage.setItem(storageKey, JSON.stringify(planner));
+                return true;
+            } catch {
+                return false;
+            }
+        }
+
+        function savePendingChanges(changes) {
+            try {
+                localStorage.setItem(changeQueueKey, JSON.stringify(changes));
+                return true;
+            } catch {
+                return false;
+            }
+        }
+
+        async function flushPendingChanges() {
+            if (flushingChanges) return false;
+            const changes = loadPendingChanges();
+            if (!changes.length) return true;
+            flushingChanges = true;
+            try {
+                while (changes.length) {
+                    const response = await fetch("/api/planner/change", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(changes[0])
+                    });
+                    if (!response.ok) throw new Error("Queued planner change failed.");
+                    changes.shift();
+                    if (!savePendingChanges(changes)) throw new Error("Could not update the offline queue.");
+                }
+                return true;
+            } catch {
+                return false;
+            } finally {
+                flushingChanges = false;
+            }
+        }
+
+        async function refreshSharedPlanner(force = false) {
+            if (!navigator.onLine) {
+                if (!scheduleView.hidden) plannerStatus.textContent = "Offline. Changes are saved on this device and will sync when reconnected.";
+                return false;
+            }
+            const requestId = ++latestRefreshRequest;
+            try {
+                const response = await fetch("/api/planner", { cache: "no-store" });
+                if (!response.ok) throw new Error("Shared planner request failed.");
+                const shared = await response.json();
+                if (requestId !== latestRefreshRequest) return false;
+
+                if (shared.revision === 0 && !migrationRunning && hasPlannerEntries(legacyPlanner)) {
+                    migrationRunning = true;
+                    try {
+                        for (const day of weekdays) {
+                            for (const collection of ["schedule", "tasks"]) {
+                                for (const item of legacyPlanner[day][collection]) {
+                                    const migration = await fetch("/api/planner/change", {
+                                        method: "POST",
+                                        headers: { "Content-Type": "application/json" },
+                                        body: JSON.stringify({ action: "upsert", day, collection, item })
+                                    });
+                                    if (!migration.ok) throw new Error("Could not migrate the saved schedule.");
+                                }
+                            }
+                        }
+                        localStorage.removeItem(storageKey);
+                    } finally {
+                        migrationRunning = false;
+                    }
+                    return await refreshSharedPlanner(true);
+                }
+
+                if (loadPendingChanges().length) {
+                    if (!await flushPendingChanges()) return false;
+                    return await refreshSharedPlanner(true);
+                }
+
+                if (force ? shared.revision >= plannerRevision : shared.revision > plannerRevision) {
+                    planner = shared.state;
+                    plannerRevision = shared.revision;
+                    savePlannerCache();
+                    if (!scheduleView.hidden && !editingEntry) renderDay();
+                }
+                if (!scheduleView.hidden) plannerStatus.textContent = "Shared schedule is up to date.";
+                return true;
+            } catch {
+                if (!scheduleView.hidden) plannerStatus.textContent = "Server unavailable. Changes stay on this device and will retry.";
+                return false;
+            }
+        }
+
+        async function savePlanner(change) {
+            savePlannerCache();
+            const changes = loadPendingChanges();
+            changes.push(change);
+            if (!savePendingChanges(changes)) {
+                plannerStatus.textContent = "This change could not be saved for offline sync on this device.";
+                return;
+            }
+
+            if (!navigator.onLine) {
+                plannerStatus.textContent = "Offline. This change is saved here and will sync when reconnected.";
+                return;
+            }
+
+            plannerStatus.textContent = "Syncing your change...";
+            if (!await flushPendingChanges()) {
+                plannerStatus.textContent = "Server unavailable. This change is saved here and will retry.";
+                return;
+            }
+            await refreshSharedPlanner(true);
+            plannerStatus.textContent = "Change shared with everyone using this link.";
+        }
+
+        function makeButton(label, className, ariaLabel, onClick) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = className;
+            button.textContent = label;
+            button.setAttribute("aria-label", ariaLabel);
+            button.addEventListener("click", onClick);
+            return button;
+        }
+
+        function formatTime(value) {
+            const [hour, minute] = value.split(":").map(Number);
+            return new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
+                .format(new Date(2000, 0, 1, hour, minute));
+        }
+
+        function makeTimeLabel(value) {
+            const time = document.createElement("time");
+            time.className = "entry-time";
+            time.dateTime = value;
+            time.textContent = formatTime(value);
+            return time;
+        }
+
+        function makeEditor(entry, collection) {
+            const form = document.createElement("form");
+            form.className = "inline-editor";
+            const title = document.createElement("input");
+            title.type = "text";
+            title.value = entry.title;
+            title.maxLength = 90;
+            title.required = true;
+            title.setAttribute("aria-label", "Edit title");
+            const time = document.createElement("input");
+            time.type = "time";
+            time.value = entry.time;
+            time.required = true;
+            time.setAttribute("aria-label", "Edit time");
+            const save = document.createElement("button");
+            save.type = "submit";
+            save.className = "quiet-button";
+            save.textContent = "Save";
+            const cancel = makeButton("Cancel", "quiet-button", "Cancel editing", () => {
+                editingEntry = null;
+                renderDay();
+            });
+            form.append(title, time, save, cancel);
+            form.addEventListener("submit", (event) => {
+                event.preventDefault();
+                const items = planner[selectedDay][collection];
+                const current = items.find((item) => item.id === entry.id);
+                if (current) {
+                    current.title = title.value.trim();
+                    current.time = time.value;
+                    editingEntry = null;
+                    renderDay();
+                    savePlanner({
+                        action: "upsert",
+                        day: selectedDay,
+                        collection,
+                        item: { ...current }
+                    });
+                }
+            });
+            return form;
+        }
+
+        function makeEntryActions(entry, collection) {
+            const actions = document.createElement("div");
+            actions.className = "entry-actions";
+            actions.append(
+                makeButton("Edit", "quiet-button", `Edit ${entry.title}`, () => {
+                    editingEntry = { id: entry.id, collection };
+                    renderDay();
+                }),
+                makeButton("Remove", "quiet-button remove", `Remove ${entry.title}`, () => {
+                    const day = selectedDay;
+                    planner[day][collection] = planner[day][collection]
+                        .filter((item) => item.id !== entry.id);
+                    renderDay();
+                    savePlanner({ action: "remove", day, collection, itemId: entry.id });
+                })
+            );
+            return actions;
+        }
+
+        function makeEmptyMessage(message) {
+            const item = document.createElement("li");
+            item.className = "empty-state";
+            item.textContent = message;
+            return item;
+        }
+
+        function renderSchedule() {
+            const list = document.getElementById("schedule-list");
+            const entries = [...planner[selectedDay].schedule].sort((first, second) => first.time.localeCompare(second.time));
+            list.replaceChildren();
+            document.getElementById("schedule-count").textContent = `${entries.length} ${entries.length === 1 ? "event" : "events"}`;
+            if (!entries.length) list.append(makeEmptyMessage("No events yet. Add one above."));
+
+            for (const entry of entries) {
+                const item = document.createElement("li");
+                item.className = "entry-item";
+                if (editingEntry?.id === entry.id && editingEntry.collection === "schedule") {
+                    item.append(makeEditor(entry, "schedule"));
+                } else {
+                    const copy = document.createElement("div");
+                    copy.className = "entry-copy";
+                    const title = document.createElement("strong");
+                    title.textContent = entry.title;
+                    copy.append(title);
+                    if (entry.imageData) {
+                        const image = document.createElement("img");
+                        image.className = "event-image";
+                        image.src = entry.imageData;
+                        image.alt = `${entry.title} image`;
+                        copy.append(image);
+                    }
+                    item.append(makeTimeLabel(entry.time), copy, makeEntryActions(entry, "schedule"));
+                }
+                list.append(item);
+            }
+        }
+
+        function renderTasks() {
+            const list = document.getElementById("task-list");
+            const entries = [...planner[selectedDay].tasks].sort((first, second) => first.time.localeCompare(second.time));
+            list.replaceChildren();
+            document.getElementById("tasks-count").textContent = `${entries.length} ${entries.length === 1 ? "task" : "tasks"}`;
+            if (!entries.length) list.append(makeEmptyMessage("No tasks yet. Add one above."));
+
+            for (const entry of entries) {
+                const item = document.createElement("li");
+                item.className = "entry-item";
+                if (editingEntry?.id === entry.id && editingEntry.collection === "tasks") {
+                    item.append(makeEditor(entry, "tasks"));
+                } else {
+                    const check = document.createElement("input");
+                    check.className = "task-check";
+                    check.type = "checkbox";
+                    check.checked = Boolean(entry.completed);
+                    check.setAttribute("aria-label", `Mark ${entry.title} complete`);
+                    check.addEventListener("change", () => {
+                        entry.completed = check.checked;
+                        renderDay();
+                        savePlanner({
+                            action: "upsert",
+                            day: selectedDay,
+                            collection: "tasks",
+                            item: { ...entry }
+                        });
+                    });
+                    const copy = document.createElement("div");
+                    copy.className = entry.completed ? "entry-copy is-complete" : "entry-copy";
+                    const title = document.createElement("strong");
+                    title.textContent = entry.title;
+                    copy.append(title);
+                    item.append(check, makeTimeLabel(entry.time), copy, makeEntryActions(entry, "tasks"));
+                }
+                list.append(item);
+            }
+        }
+
+        function renderDay() {
+            document.getElementById("selected-day-heading").textContent = selectedDay;
+            document.querySelectorAll(".day-tab").forEach((tab) => {
+                tab.setAttribute("aria-selected", String(tab.dataset.day === selectedDay));
+            });
+            const day = planner[selectedDay];
+            const eventLabel = day.schedule.length === 1 ? "event" : "events";
+            const taskLabel = day.tasks.length === 1 ? "task" : "tasks";
+            document.getElementById("day-count").textContent = `${day.schedule.length} ${eventLabel} · ${day.tasks.length} ${taskLabel}`;
+            renderSchedule();
+            renderTasks();
+        }
+
+        function makeId() {
+            return globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        }
+
+        function getOrCreateProfileId() {
+            try {
+                let profileId = localStorage.getItem(profileIdStorageKey);
+                if (!profileId) {
+                    profileId = makeId();
+                    localStorage.setItem(profileIdStorageKey, profileId);
+                }
+                return profileId;
+            } catch {
+                return makeId();
+            }
+        }
+
+        const currentProfileId = getOrCreateProfileId();
+        let showInOnlineList = true;
+        let currentProfile = { profileId: currentProfileId, username: "", avatarData: "", bio: "" };
+        let profileNeedsSync = false;
+
+        try {
+            const savedProfile = JSON.parse(localStorage.getItem(profileStorageKey) || "null");
+            if (savedProfile?.profileId === currentProfileId) {
+                currentProfile = savedProfile;
+                profileNeedsSync = Boolean(savedProfile.pending);
+            }
+            showInOnlineList = localStorage.getItem(presencePreferenceKey) !== "false";
+        } catch {
+            showInOnlineList = true;
+        }
+
+        function cacheCurrentProfile() {
+            try {
+                localStorage.setItem(profileStorageKey, JSON.stringify({ ...currentProfile, pending: profileNeedsSync }));
+            } catch {
+                profileStatus.textContent = "This profile could not be cached on this device.";
+            }
+        }
+
+        function renderProfileForm() {
+            document.getElementById("profile-username").value = currentProfile.username || "";
+            document.getElementById("profile-bio").value = currentProfile.bio || "";
+            const photo = document.getElementById("profile-photo-preview");
+            const initials = document.getElementById("profile-initials");
+            photo.hidden = !currentProfile.avatarData;
+            photo.src = currentProfile.avatarData || "";
+            initials.hidden = Boolean(currentProfile.avatarData);
+            initials.textContent = (currentProfile.username || "7D").slice(0, 2).toUpperCase();
+            showActiveCheckbox.checked = showInOnlineList;
+        }
+
+        async function saveProfileToServer() {
+            if (!navigator.onLine) {
+                profileNeedsSync = true;
+                cacheCurrentProfile();
+                return false;
+            }
+            const response = await fetch("/api/profiles", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(currentProfile)
+            });
+            if (!response.ok) throw new Error("Profile could not be saved to the shared database.");
+            const result = await response.json();
+            currentProfile = result.profile;
+            profileNeedsSync = false;
+            cacheCurrentProfile();
+            renderProfileForm();
+            return true;
+        }
+
+        async function initializeProfile(firstName) {
+            if (!currentProfile.username) {
+                currentProfile.username = firstName.toLowerCase().replace(/[^a-z0-9_.-]/g, "").slice(0, 24) || "member";
+            }
+            cacheCurrentProfile();
+            renderProfileForm();
+            if (!navigator.onLine) {
+                profileStatus.textContent = "Using this device's saved profile while offline.";
+                return;
+            }
+
+            try {
+                const response = await fetch(`/api/profiles/${encodeURIComponent(currentProfileId)}`, { cache: "no-store" });
+                if (response.ok) {
+                    currentProfile = await response.json();
+                    cacheCurrentProfile();
+                    renderProfileForm();
+                } else if (response.status === 404) {
+                    await saveProfileToServer();
+                } else {
+                    throw new Error("Profile could not be loaded.");
+                }
+                profileStatus.textContent = "Profile is up to date.";
+                await syncPresence();
+            } catch {
+                profileStatus.textContent = "Profile is saved on this device and will sync when online.";
+            }
+        }
+
+        async function resizeProfilePhoto(file) {
+            if (file.size > 8 * 1024 * 1024) throw new Error("Choose an image smaller than 8 MB.");
+            const bitmap = await createImageBitmap(file);
+            const side = 256;
+            const scale = Math.min(side / bitmap.width, side / bitmap.height);
+            const canvas = document.createElement("canvas");
+            canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+            canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+            const context = canvas.getContext("2d");
+            if (!context) throw new Error("This image could not be resized.");
+            context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+            bitmap.close?.();
+            return canvas.toDataURL("image/jpeg", 0.82);
+        }
+
+        async function resizeScheduleImage(file) {
+            if (!file.type.startsWith("image/")) throw new Error("Choose an image file.");
+            if (file.size > 8 * 1024 * 1024) throw new Error("Choose an image smaller than 8 MB.");
+            const bitmap = await createImageBitmap(file);
+            const side = 1200;
+            const scale = Math.min(1, side / Math.max(bitmap.width, bitmap.height));
+            const canvas = document.createElement("canvas");
+            canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+            canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+            const context = canvas.getContext("2d");
+            if (!context) {
+                bitmap.close?.();
+                throw new Error("This schedule image could not be resized.");
+            }
+            context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+            bitmap.close?.();
+            for (let quality = 0.84; quality >= 0.45; quality -= 0.08) {
+                const imageData = canvas.toDataURL("image/jpeg", quality);
+                if (imageData.length <= 2_000_000) return imageData;
+            }
+            throw new Error("Choose a smaller or simpler image.");
+        }
+
+        function renderAdminScores(data) {
+            const scores = document.getElementById("admin-score-list");
+            const events = document.getElementById("admin-score-events");
+            scores.replaceChildren();
+            events.replaceChildren();
+            if (!data.scores.length) {
+                const empty = document.createElement("li");
+                empty.textContent = "No points have been recorded yet.";
+                scores.append(empty);
+            }
+            for (const score of data.scores) {
+                const row = document.createElement("li");
+                const name = document.createElement("span");
+                const total = document.createElement("strong");
+                name.textContent = score.personName;
+                total.textContent = `${score.points} ${score.points === 1 ? "point" : "points"}`;
+                total.className = score.points < 0 ? "score-negative" : "score-positive";
+                row.append(name, total);
+                scores.append(row);
+            }
+            if (!data.events.length) {
+                const empty = document.createElement("li");
+                empty.textContent = "No recent point changes.";
+                events.append(empty);
+            }
+            for (const event of data.events) {
+                const row = document.createElement("li");
+                const amount = document.createElement("strong");
+                const detail = document.createElement("span");
+                const date = document.createElement("small");
+                amount.textContent = `${event.pointsDelta > 0 ? "+" : ""}${event.pointsDelta}`;
+                amount.className = event.pointsDelta < 0 ? "score-negative" : "score-positive";
+                detail.textContent = ` ${event.personName}${event.reason ? ` — ${event.reason}` : ""}`;
+                date.textContent = new Date(event.createdAt * 1000).toLocaleString();
+                row.append(amount, detail, date);
+                events.append(row);
+            }
+            document.getElementById("admin-status").textContent = data.source === "backup"
+                ? "Showing the most recent scoreboard backup."
+                : "";
+        }
+
+        function renderAdminPeople(people) {
+            adminPeople = people;
+            const roster = document.getElementById("admin-roster");
+            const scorePerson = document.getElementById("score-person");
+            roster.replaceChildren();
+            scorePerson.replaceChildren();
+            for (const person of people) {
+                if (person.isActive) {
+                    const option = document.createElement("option");
+                    option.value = person.personKey;
+                    option.textContent = person.displayName;
+                    scorePerson.append(option);
+                }
+                const row = document.createElement("li");
+                const name = document.createElement("span");
+                const role = document.createElement("span");
+                const actions = document.createElement("div");
+                name.textContent = person.displayName;
+                role.textContent = `${person.isAdmin ? "Admin" : "Member"} · ${person.isActive ? "Active" : "Disabled"}`;
+                actions.className = "admin-roster-actions";
+                actions.append(
+                    makeButton(
+                        person.isAdmin ? "Remove admin" : "Make admin",
+                        "quiet-button",
+                        `${person.isAdmin ? "Remove admin from" : "Make"} ${person.displayName}`,
+                        () => updateRosterPerson(person, { isAdmin: !person.isAdmin })
+                    ),
+                    makeButton(
+                        person.isActive ? "Disable" : "Enable",
+                        "quiet-button",
+                        `${person.isActive ? "Disable" : "Enable"} ${person.displayName}`,
+                        () => updateRosterPerson(person, { isActive: !person.isActive })
+                    ),
+                    makeButton(
+                        "New code",
+                        "quiet-button",
+                        `Regenerate access code for ${person.displayName}`,
+                        () => regeneratePersonCode(person)
+                    )
+                );
+                row.append(name, role, actions);
+                roster.append(row);
+            }
+            if (!people.length) {
+                const empty = document.createElement("li");
+                empty.textContent = "No invited people yet.";
+                roster.append(empty);
+                const option = document.createElement("option");
+                option.value = "";
+                option.textContent = "Add a person first";
+                scorePerson.append(option);
+            }
+        }
+
+        function showGeneratedAccessCode(personName, accessCode) {
+            const result = document.getElementById("access-code-result");
+            result.replaceChildren();
+            const label = document.createElement("p");
+            label.textContent = `Copy and privately share ${personName}'s new access code. It cannot be viewed again.`;
+            const code = document.createElement("code");
+            code.textContent = accessCode;
+            result.append(label, code);
+            result.hidden = false;
+        }
+
+        async function updateRosterPerson(person, changes) {
+            const status = document.getElementById("admin-status");
+            status.textContent = `Updating ${person.displayName}...`;
+            try {
+                const response = await fetch(`/api/admin/people/${encodeURIComponent(person.personKey)}`, {
+                    method: "PATCH",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(changes)
+                });
+                const result = await response.json();
+                if (!response.ok) throw new Error(result.error || "The roster update failed.");
+                await refreshAdminPanel();
+                status.textContent = `${person.displayName}'s access was updated.`;
+            } catch (error) {
+                status.textContent = error.message || "The roster update failed.";
+            }
+        }
+
+        async function regeneratePersonCode(person) {
+            const status = document.getElementById("admin-status");
+            status.textContent = `Generating a new code for ${person.displayName}...`;
+            try {
+                const response = await fetch(`/api/admin/people/${encodeURIComponent(person.personKey)}/regenerate-code`, {
+                    method: "POST"
+                });
+                const result = await response.json();
+                if (!response.ok) throw new Error(result.error || "The access code could not be regenerated.");
+                showGeneratedAccessCode(person.displayName, result.accessCode);
+                status.textContent = "The previous code is no longer valid.";
+            } catch (error) {
+                status.textContent = error.message || "The access code could not be regenerated.";
+            }
+        }
+
+        async function refreshAdminPanel() {
+            const [scoresResponse, peopleResponse] = await Promise.all([
+                fetch("/api/admin/scores", { cache: "no-store" }),
+                fetch("/api/admin/people", { cache: "no-store" })
+            ]);
+            const scores = await scoresResponse.json();
+            const roster = await peopleResponse.json();
+            if (scoresResponse.status === 401 || peopleResponse.status === 401) {
+                adminScoreboard.hidden = true;
+                adminLoginForm.hidden = false;
+                throw new Error("Admin session expired. Enter the passcode again.");
+            }
+            if (!scoresResponse.ok) throw new Error(scores.error || "The scoreboard could not be loaded.");
+            if (!peopleResponse.ok) throw new Error(roster.error || "The access roster could not be loaded.");
+            renderAdminScores(scores);
+            renderAdminPeople(roster.people);
+        }
+
+        async function openAdminPanel() {
+            adminLoginForm.hidden = true;
+            adminScoreboard.hidden = true;
+            document.getElementById("admin-status").textContent = "Checking admin access...";
+            adminDialog.showModal();
+            try {
+                const response = await fetch("/api/admin/session", { cache: "no-store" });
+                const state = await response.json();
+                if (!response.ok) throw new Error(state.error || "Admin access could not be checked.");
+                if (state.authenticated) {
+                    adminScoreboard.hidden = false;
+                    await refreshAdminPanel();
+                } else {
+                    adminLoginForm.hidden = false;
+                    document.getElementById("admin-status").textContent = "";
+                    document.getElementById("admin-passcode").focus();
+                }
+            } catch (error) {
+                document.getElementById("admin-status").textContent = error.message || "Admin access is unavailable.";
+            }
+        }
+
+        adminLoginForm.addEventListener("submit", async (event) => {
+            event.preventDefault();
+            const passcode = document.getElementById("admin-passcode");
+            const status = document.getElementById("admin-status");
+            status.textContent = "Checking access code...";
+            try {
+                const response = await fetch("/api/access/login", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ accessCode: passcode.value })
+                });
+                const result = await response.json();
+                if (!response.ok) throw new Error(result.error || "Admin access could not be opened.");
+                passcode.value = "";
+                if (!result.isAdmin) throw new Error("This code is for member access, not admin access.");
+                adminLoginForm.hidden = true;
+                adminScoreboard.hidden = false;
+                await refreshAdminPanel();
+            } catch (error) {
+                status.textContent = error.message || "Admin access could not be opened.";
+            }
+        });
+
+        document.getElementById("admin-logout").addEventListener("click", async () => {
+            const status = document.getElementById("admin-status");
+            try {
+                const response = await fetch("/api/access/logout", { method: "POST" });
+                if (!response.ok) throw new Error("Could not close the admin session.");
+                adminScoreboard.hidden = true;
+                adminLoginForm.hidden = false;
+                document.getElementById("admin-passcode").value = "";
+                status.textContent = "You are signed out.";
+            } catch (error) {
+                status.textContent = error.message || "Could not close the admin session.";
+            }
+        });
+
+        document.getElementById("admin-score-form").addEventListener("submit", async (event) => {
+            event.preventDefault();
+            const form = event.currentTarget;
+            if (!form.reportValidity()) return;
+            const values = new FormData(form);
+            const points = Number(values.get("points"));
+            const pointsDelta = points * Number(values.get("direction"));
+            const status = document.getElementById("admin-status");
+            status.textContent = "Recording point change...";
+            try {
+                const response = await fetch("/api/admin/scores", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        personKey: values.get("personKey"),
+                        pointsDelta,
+                        reason: values.get("reason")
+                    })
+                });
+                const result = await response.json();
+                if (!response.ok) throw new Error(result.error || "The point change could not be saved.");
+                document.getElementById("score-reason").value = "";
+                await refreshAdminPanel();
+                status.textContent = "Point change saved.";
+            } catch (error) {
+                status.textContent = error.message || "The point change could not be saved.";
+            }
+        });
+
+        document.getElementById("admin-person-form").addEventListener("submit", async (event) => {
+            event.preventDefault();
+            const form = event.currentTarget;
+            if (!form.reportValidity()) return;
+            const values = new FormData(form);
+            const status = document.getElementById("admin-status");
+            status.textContent = "Adding person...";
+            try {
+                const response = await fetch("/api/admin/people", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        displayName: values.get("displayName"),
+                        isAdmin: values.get("isAdmin") === "true"
+                    })
+                });
+                const result = await response.json();
+                if (!response.ok) throw new Error(result.error || "The person could not be added.");
+                form.reset();
+                showGeneratedAccessCode(result.person.displayName, result.accessCode);
+                await refreshAdminPanel();
+                status.textContent = "Person added. Copy their access code now.";
+            } catch (error) {
+                status.textContent = error.message || "The person could not be added.";
+            }
+        });
+
+        document.getElementById("my-points-button").addEventListener("click", openMyPoints);
+        document.getElementById("my-points-close").addEventListener("click", () => myPointsDialog.close());
+        document.getElementById("my-points-login-form").addEventListener("submit", async (event) => {
+            event.preventDefault();
+            const code = document.getElementById("my-points-code");
+            const status = document.getElementById("my-points-status");
+            status.textContent = "Checking access code...";
+            try {
+                const response = await fetch("/api/access/login", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ accessCode: code.value })
+                });
+                const result = await response.json();
+                if (!response.ok) throw new Error(result.error || "Sign-in failed.");
+                code.value = "";
+                if (result.isAdmin && result.personName === "Site administrator") {
+                    throw new Error("Use a named roster account to view personal points.");
+                }
+                await refreshMyPoints();
+            } catch (error) {
+                status.textContent = error.message || "Sign-in failed.";
+            }
+        });
+
+        document.getElementById("my-points-logout").addEventListener("click", async () => {
+            const status = document.getElementById("my-points-status");
+            try {
+                const response = await fetch("/api/access/logout", { method: "POST" });
+                if (!response.ok) throw new Error("Could not sign out.");
+                document.getElementById("personal-score").hidden = true;
+                document.getElementById("my-points-logout").hidden = true;
+                myPointsLoginForm.hidden = false;
+                status.textContent = "You are signed out.";
+            } catch (error) {
+                status.textContent = error.message || "Could not sign out.";
+            }
+        });
+
+        async function refreshMyPoints() {
+            const response = await fetch("/api/my/points", { cache: "no-store" });
+            const result = await response.json();
+            if (!response.ok) throw new Error(result.error || "Your points could not be loaded.");
+            const score = document.getElementById("personal-score");
+            score.replaceChildren();
+            const label = document.createElement("span");
+            const total = document.createElement("strong");
+            label.textContent = `${result.personName}, your current total is`;
+            total.textContent = `${result.points} ${result.points === 1 ? "point" : "points"}`;
+            total.className = result.points < 0 ? "score-negative" : "score-positive";
+            score.append(label, total);
+            score.hidden = false;
+            myPointsLoginForm.hidden = true;
+            document.getElementById("my-points-logout").hidden = false;
+            document.getElementById("my-points-status").textContent = "";
+        }
+
+        async function openMyPoints() {
+            const score = document.getElementById("personal-score");
+            score.hidden = true;
+            myPointsLoginForm.hidden = false;
+            document.getElementById("my-points-logout").hidden = true;
+            document.getElementById("my-points-status").textContent = "Checking sign-in...";
+            myPointsDialog.showModal();
+            try {
+                const response = await fetch("/api/access/session", { cache: "no-store" });
+                const result = await response.json();
+                if (!response.ok) throw new Error(result.error || "Sign-in could not be checked.");
+                if (result.authenticated) await refreshMyPoints();
+                else document.getElementById("my-points-status").textContent = "";
+            } catch (error) {
+                document.getElementById("my-points-status").textContent = error.message || "Sign-in could not be checked.";
+            }
+        }
+
+        function openInstallHelp() {
+            const installButton = document.getElementById("install-confirm");
+            installButton.hidden = !deferredInstallPrompt;
+            installDialog.showModal();
+        }
+
+        document.getElementById("install-button").addEventListener("click", openInstallHelp);
+        document.getElementById("install-close").addEventListener("click", () => installDialog.close());
+        document.getElementById("install-confirm").addEventListener("click", async () => {
+            if (!deferredInstallPrompt) return;
+            deferredInstallPrompt.prompt();
+            await deferredInstallPrompt.userChoice;
+            deferredInstallPrompt = null;
+            document.getElementById("install-confirm").hidden = true;
+        });
+        window.addEventListener("beforeinstallprompt", (event) => {
+            event.preventDefault();
+            deferredInstallPrompt = event;
+        });
+        window.addEventListener("appinstalled", () => {
+            deferredInstallPrompt = null;
+            document.getElementById("install-button").textContent = "App installed";
+            document.getElementById("install-confirm").hidden = true;
+        });
+
+        function renderPresence(users) {
+            const list = document.getElementById("online-users");
+            list.replaceChildren();
+            document.getElementById("online-count").textContent = `${users.length} online`;
+            for (const user of users) {
+                const item = document.createElement("li");
+                item.className = "presence-user";
+                const avatar = document.createElement("span");
+                avatar.className = "presence-avatar";
+                if (user.avatarData) {
+                    const image = document.createElement("img");
+                    image.src = user.avatarData;
+                    image.alt = "";
+                    avatar.append(image);
+                } else {
+                    avatar.textContent = user.username.slice(0, 2).toUpperCase();
+                }
+                const name = document.createElement("span");
+                name.textContent = user.username + (user.profileId === currentProfileId ? " (you)" : "");
+                item.append(avatar, name);
+                list.append(item);
+            }
+        }
+
+        async function refreshPresence() {
+            if (!navigator.onLine || scheduleView.hidden) return;
+            try {
+                const response = await fetch("/api/presence", { cache: "no-store" });
+                if (response.ok) renderPresence((await response.json()).users);
+            } catch {
+                document.getElementById("online-count").textContent = "Online status unavailable";
+            }
+        }
+
+        async function syncPresence() {
+            if (!navigator.onLine || !currentProfile.username) return;
+            const active = showInOnlineList && document.visibilityState === "visible" && !scheduleView.hidden;
+            try {
+                const response = await fetch("/api/presence", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ profileId: currentProfileId, active })
+                });
+                if (response.ok) await refreshPresence();
+            } catch {
+                return;
+            }
+        }
+
+        function switchPlannerView(view) {
+            const showProfile = view === "profile";
+            schedulePanel.hidden = showProfile;
+            profilePanel.hidden = !showProfile;
+            document.getElementById("schedule-tab").setAttribute("aria-selected", String(!showProfile));
+            document.getElementById("profile-tab").setAttribute("aria-selected", String(showProfile));
+            if (showProfile) {
+                renderProfileForm();
+                document.getElementById("profile-username").focus();
+            } else {
+                document.getElementById("selected-day-heading").focus();
+            }
+        }
+
+        function openSchedule(firstName) {
+            welcomeView.hidden = true;
+            scheduleView.hidden = false;
+            page.classList.add("is-planning");
+            document.getElementById("planner-greeting").textContent = `Welcome, ${firstName}. Plan your week below.`;
+            document.querySelector(".topbar .eyebrow").textContent = "WEEKDAY PLANNER";
+            document.title = "Your Schedule | 7-Diamond";
+            renderDay();
+            document.getElementById("planner-heading").focus();
+            initializeProfile(firstName);
+            if (!navigator.onLine) {
+                plannerStatus.textContent = "Offline. Changes are saved on this device and will sync when reconnected.";
+            }
+
+            if (window.matchMedia("(prefers-reduced-motion: reduce)").matches || typeof scheduleView.animate !== "function") {
+                transitionRunning = false;
+                return;
+            }
+
+            const entrance = scheduleView.animate(
+                [
+                    { opacity: 0, transform: "translateY(14px)" },
+                    { opacity: 1, transform: "translateY(0)" }
+                ],
+                { duration: 360, easing: "cubic-bezier(0.2, 0.7, 0.2, 1)" }
+            );
+            entrance.onfinish = () => { transitionRunning = false; };
+        }
+
+        document.getElementById("welcome-form").addEventListener("submit", (event) => {
+            event.preventDefault();
+            if (!event.currentTarget.reportValidity()) return;
+            if (transitionRunning) return;
+
+            transitionRunning = true;
+            const firstName = fullName.value.trim().split(/\\s+/)[0];
+            if (window.matchMedia("(prefers-reduced-motion: reduce)").matches || typeof welcomeView.animate !== "function") {
+                openSchedule(firstName);
+                return;
+            }
+
+            const exit = welcomeView.animate(
+                [
+                    { opacity: 1, transform: "translateY(0)" },
+                    { opacity: 0, transform: "translateY(-8px)" }
+                ],
+                { duration: 160, easing: "ease-in", fill: "forwards" }
+            );
+            exit.onfinish = () => openSchedule(firstName);
+        });
+
+        document.querySelectorAll(".day-tab").forEach((tab) => {
+            tab.addEventListener("click", () => {
+                selectedDay = tab.dataset.day;
+                editingEntry = null;
+                renderDay();
+            });
+        });
+
+        document.getElementById("schedule-tab").addEventListener("click", () => switchPlannerView("schedule"));
+        document.getElementById("profile-tab").addEventListener("click", () => switchPlannerView("profile"));
+        document.getElementById("settings-button").addEventListener("click", () => settingsDialog.showModal());
+        document.getElementById("settings-close").addEventListener("click", () => settingsDialog.close());
+        document.getElementById("settings-done").addEventListener("click", () => settingsDialog.close());
+        document.getElementById("admin-button").addEventListener("click", openAdminPanel);
+        document.getElementById("admin-close").addEventListener("click", () => adminDialog.close());
+
+        showActiveCheckbox.checked = showInOnlineList;
+        showActiveCheckbox.addEventListener("change", () => {
+            showInOnlineList = showActiveCheckbox.checked;
+            try {
+                localStorage.setItem(presencePreferenceKey, String(showInOnlineList));
+            } catch {
+                plannerStatus.textContent = "The visibility setting could not be saved on this device.";
+            }
+            syncPresence();
+        });
+
+        document.getElementById("profile-photo-input").addEventListener("change", async (event) => {
+            const input = event.currentTarget;
+            const file = input.files?.[0];
+            if (!file) return;
+            profileStatus.textContent = "Preparing picture...";
+            try {
+                currentProfile.avatarData = await resizeProfilePhoto(file);
+                profileNeedsSync = true;
+                cacheCurrentProfile();
+                renderProfileForm();
+                if (navigator.onLine) {
+                    await saveProfileToServer();
+                    profileStatus.textContent = "Picture saved to your profile.";
+                    await refreshPresence();
+                } else {
+                    profileStatus.textContent = "Picture saved here; it will sync when online.";
+                }
+            } catch (error) {
+                profileStatus.textContent = error.message || "The picture could not be saved.";
+            }
+            input.value = "";
+        });
+
+        document.getElementById("profile-form").addEventListener("submit", async (event) => {
+            event.preventDefault();
+            const usernameInput = document.getElementById("profile-username");
+            if (!usernameInput.reportValidity()) return;
+            currentProfile.username = usernameInput.value.trim();
+            currentProfile.bio = document.getElementById("profile-bio").value.trim();
+            profileNeedsSync = true;
+            cacheCurrentProfile();
+            renderProfileForm();
+            if (!navigator.onLine) {
+                profileStatus.textContent = "Profile saved here; it will sync when online.";
+                return;
+            }
+            profileStatus.textContent = "Saving profile...";
+            try {
+                await saveProfileToServer();
+                profileStatus.textContent = "Profile saved for everyone using this link.";
+                await syncPresence();
+                await refreshPresence();
+            } catch {
+                profileNeedsSync = true;
+                cacheCurrentProfile();
+                profileStatus.textContent = "Profile is saved on this device and will retry when online.";
+            }
+        });
+
+        document.getElementById("schedule-image").addEventListener("change", async (event) => {
+            const input = event.currentTarget;
+            const file = input.files?.[0];
+            const preview = document.getElementById("schedule-image-preview");
+            if (!file) {
+                scheduleImageData = "";
+                preview.hidden = true;
+                preview.removeAttribute("src");
+                return;
+            }
+            try {
+                scheduleImageData = await resizeScheduleImage(file);
+                preview.src = scheduleImageData;
+                preview.hidden = false;
+            } catch (error) {
+                scheduleImageData = "";
+                preview.hidden = true;
+                preview.removeAttribute("src");
+                plannerStatus.textContent = error.message || "That schedule image could not be prepared.";
+                input.value = "";
+            }
+        });
+
+        document.getElementById("schedule-form").addEventListener("submit", (event) => {
+            event.preventDefault();
+            const form = event.currentTarget;
+            const values = new FormData(form);
+            const day = selectedDay;
+            const entry = {
+                id: makeId(),
+                title: values.get("title").trim(),
+                time: values.get("time"),
+                ...(scheduleImageData ? { imageData: scheduleImageData } : {})
+            };
+            planner[day].schedule.push(entry);
+            form.reset();
+            scheduleImageData = "";
+            document.getElementById("schedule-image-preview").hidden = true;
+            document.getElementById("schedule-image-preview").removeAttribute("src");
+            renderDay();
+            savePlanner({ action: "upsert", day, collection: "schedule", item: entry });
+            document.getElementById("schedule-title").focus();
+        });
+
+        document.getElementById("task-form").addEventListener("submit", (event) => {
+            event.preventDefault();
+            const form = event.currentTarget;
+            const values = new FormData(form);
+            const day = selectedDay;
+            const entry = {
+                id: makeId(),
+                title: values.get("title").trim(),
+                time: values.get("time"),
+                completed: false
+            };
+            planner[day].tasks.push(entry);
+            form.reset();
+            renderDay();
+            savePlanner({ action: "upsert", day, collection: "tasks", item: entry });
+            document.getElementById("task-title").focus();
+        });
+
+        refreshSharedPlanner();
+        window.setInterval(() => {
+            if (document.visibilityState === "visible") refreshSharedPlanner();
+        }, 2000);
+        window.setInterval(() => {
+            if (document.visibilityState === "visible") {
+                syncPresence();
+                refreshPresence();
+            }
+        }, 15000);
+        window.addEventListener("focus", () => {
+            refreshSharedPlanner();
+            syncPresence();
+            refreshPresence();
+        });
+        document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState === "visible") {
+                syncPresence();
+                refreshPresence();
+            }
+        });
+        window.addEventListener("online", async () => {
+            await refreshSharedPlanner(true);
+            if (profileNeedsSync) {
+                try {
+                    await saveProfileToServer();
+                    profileStatus.textContent = "Your offline profile changes are synced.";
+                } catch {
+                    profileStatus.textContent = "Profile sync failed and will retry while online.";
+                }
+            }
+            await syncPresence();
+            await refreshPresence();
+        });
+        window.addEventListener("offline", () => {
+            if (!scheduleView.hidden) plannerStatus.textContent = "Offline. Changes are saved on this device and will sync when reconnected.";
+        });
+
+        if ("serviceWorker" in navigator && window.isSecureContext) {
+            navigator.serviceWorker.register("/service-worker.js").catch(() => {});
+        }
+    </script>
+</body>
+</html>"""
+
+
+if __name__ == "__main__":
+    app.run(debug=True, port=9999)  # We are forcing port 9999
