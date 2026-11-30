@@ -926,12 +926,12 @@ def admin_people():
     if not isinstance(is_admin, bool):
         return jsonify(error="Choose whether this person is an admin."), 400
     display_name, name_key = normalize_person_name(display_name)
-    access_code = secrets.token_urlsafe(12)
+    access_code = secrets.token_urlsafe(12) if is_admin else None
     person = {
         "personKey": secrets.token_urlsafe(18),
         "nameKey": name_key,
         "displayName": display_name,
-        "accessCodeHash": hash_access_code(access_code),
+        "accessCodeHash": hash_access_code(access_code or secrets.token_urlsafe(32)),
         "isAdmin": is_admin,
         "isActive": True,
         "accessVersion": 1,
@@ -961,15 +961,17 @@ def admin_people():
         _last_backup_revision = backup_revision
         return jsonify(error="The person was added to the backup, but the primary needs restoration."), 503
     _last_backup_revision = None
-    return jsonify(
-        person={
+    response = {
+        "person": {
             "personKey": person["personKey"],
             "displayName": display_name,
             "isAdmin": is_admin,
             "isActive": True,
-        },
-        accessCode=access_code,
-    ), 201
+        }
+    }
+    if access_code:
+        response["accessCode"] = access_code
+    return jsonify(response), 201
 
 
 @app.patch("/api/admin/people/<person_key>")
@@ -988,10 +990,17 @@ def update_admin_person(person_key):
             payload.get("isAdmin") is False or payload.get("isActive") is False
         ):
             return jsonify(error="You cannot remove your own admin access."), 400
+        generated_access_code = None
         if "isAdmin" in payload:
             if not isinstance(payload["isAdmin"], bool):
                 return jsonify(error="Admin access must be enabled or disabled."), 400
+            was_admin = person["isAdmin"]
             person["isAdmin"] = payload["isAdmin"]
+            if person["isAdmin"] and not was_admin:
+                generated_access_code = secrets.token_urlsafe(12)
+                person["accessCodeHash"] = hash_access_code(generated_access_code)
+            elif was_admin and not person["isAdmin"]:
+                person["accessCodeHash"] = hash_access_code(secrets.token_urlsafe(32))
         if "isActive" in payload:
             if not isinstance(payload["isActive"], bool):
                 return jsonify(error="Account access must be enabled or disabled."), 400
@@ -1006,14 +1015,17 @@ def update_admin_person(person_key):
             _last_backup_revision = backup_revision
             raise
         _last_backup_revision = revision
-        return jsonify(
-            person={
+        response = {
+            "person": {
                 "personKey": person["personKey"],
                 "displayName": person["displayName"],
                 "isAdmin": person["isAdmin"],
                 "isActive": person["isActive"],
             }
-        )
+        }
+        if generated_access_code:
+            response["accessCode"] = generated_access_code
+        return jsonify(response)
     except Exception:
         app.logger.exception("Could not update access roster membership")
         return jsonify(error="The roster change could not be saved to both databases."), 503
@@ -1030,6 +1042,8 @@ def regenerate_person_code(person_key):
         person = read_person(person_key)
         if person is None:
             return jsonify(error="Person not found."), 404
+        if not person["isAdmin"]:
+            return jsonify(error="Only admins can have an admin access code."), 409
         access_code = secrets.token_urlsafe(12)
         person["accessCodeHash"] = hash_access_code(access_code)
         person["accessVersion"] += 1
@@ -2295,7 +2309,7 @@ def home():
                 <h3>Recent point changes</h3>
                 <ol class="admin-score-events" id="admin-score-events"></ol>
                 <h3>Access roster</h3>
-                <p class="dialog-copy">Only people on this list can sign in. Share each generated code privately; it is shown only once.</p>
+                <p class="dialog-copy">Only admins receive an access code. Members get a code only if they are promoted to admin. Codes are shown once; share them privately.</p>
                 <form class="admin-person-form" id="admin-person-form">
                     <div class="field">
                         <label for="new-person-name">Name</label>
@@ -3035,18 +3049,24 @@ def home():
                         "quiet-button",
                         `${person.isAdmin ? "Remove admin from" : "Make"} ${person.displayName}`,
                         () => updateRosterPerson(person, { isAdmin: !person.isAdmin })
-                    ),
+                    )
+                );
+                if (person.isAdmin) {
+                    actions.append(
+                        makeButton(
+                            "New code",
+                            "quiet-button",
+                            `Regenerate admin access code for ${person.displayName}`,
+                            () => regeneratePersonCode(person)
+                        )
+                    );
+                }
+                actions.append(
                     makeButton(
                         person.isActive ? "Disable" : "Enable",
                         "quiet-button",
                         `${person.isActive ? "Disable" : "Enable"} ${person.displayName}`,
                         () => updateRosterPerson(person, { isActive: !person.isActive })
-                    ),
-                    makeButton(
-                        "New code",
-                        "quiet-button",
-                        `Regenerate access code for ${person.displayName}`,
-                        () => regeneratePersonCode(person)
                     )
                 );
                 row.append(name, role, actions);
@@ -3077,6 +3097,11 @@ def home():
         async function updateRosterPerson(person, changes) {
             const status = document.getElementById("admin-status");
             status.textContent = `Updating ${person.displayName}...`;
+            if (Object.prototype.hasOwnProperty.call(changes, "isAdmin")) {
+                const result = document.getElementById("access-code-result");
+                result.replaceChildren();
+                result.hidden = true;
+            }
             try {
                 const response = await fetch(`/api/admin/people/${encodeURIComponent(person.personKey)}`, {
                     method: "PATCH",
@@ -3085,8 +3110,11 @@ def home():
                 });
                 const result = await response.json();
                 if (!response.ok) throw new Error(result.error || "The roster update failed.");
+                if (result.accessCode) showGeneratedAccessCode(person.displayName, result.accessCode);
                 await refreshAdminPanel();
-                status.textContent = `${person.displayName}'s access was updated.`;
+                status.textContent = result.accessCode
+                    ? `${person.displayName} is now an admin. Copy the new access code above.`
+                    : `${person.displayName}'s access was updated.`;
             } catch (error) {
                 status.textContent = error.message || "The roster update failed.";
             }
@@ -3220,6 +3248,9 @@ def home():
             if (!form.reportValidity()) return;
             const values = new FormData(form);
             const status = document.getElementById("admin-status");
+            const codeResult = document.getElementById("access-code-result");
+            codeResult.replaceChildren();
+            codeResult.hidden = true;
             status.textContent = "Adding person...";
             try {
                 const response = await fetch("/api/admin/people", {
@@ -3233,9 +3264,13 @@ def home():
                 const result = await response.json();
                 if (!response.ok) throw new Error(result.error || "The person could not be added.");
                 form.reset();
-                showGeneratedAccessCode(result.person.displayName, result.accessCode);
+                if (result.accessCode) {
+                    showGeneratedAccessCode(result.person.displayName, result.accessCode);
+                }
                 await refreshAdminPanel();
-                status.textContent = "Person added. Copy their access code now.";
+                status.textContent = result.accessCode
+                    ? "Admin added. Copy the access code now."
+                    : "Member added. No access code was issued.";
             } catch (error) {
                 status.textContent = error.message || "The person could not be added.";
             }
