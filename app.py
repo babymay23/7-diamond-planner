@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
@@ -8,6 +9,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from authlib.integrations.flask_client import OAuth
 from flask import Flask, Response, jsonify, request, session
 
 app = Flask(__name__)
@@ -24,12 +26,24 @@ DATABASE_URL = os.environ.get("DATABASE_URL")
 BACKUP_PLANNER_DATABASE = Path(os.environ.get("SEVEN_DIAMOND_BACKUP_DATABASE", Path(__file__).with_name("shared_planner.backup.sqlite3")))
 BACKUP_DATABASE_URL = os.environ.get("BACKUP_DATABASE_URL")
 ADMIN_PASSCODE = os.environ.get("ADMIN_PASSCODE")
+GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID")
+GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET")
+GOOGLE_LOGIN_CONFIGURED = bool(GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET)
 LEGACY_WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")
 TASKS_DAY = "Tasks"
 PLANNER_COLLECTIONS = ("schedule", "tasks")
 PROFILE_USERNAME_PATTERN = re.compile(r"[\w.-]{2,24}", re.UNICODE)
 SCHEDULE_IMAGE_MAX_LENGTH = 2_000_000
 _last_backup_revision = None
+
+oauth = OAuth(app)
+google = oauth.register(
+    name="google",
+    client_id=GOOGLE_CLIENT_ID,
+    client_secret=GOOGLE_CLIENT_SECRET,
+    server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
+    client_kwargs={"scope": "openid email profile"},
+)
 
 
 def connect_planner_database(backup=False):
@@ -110,6 +124,15 @@ def initialize_planner_database(backup=False):
             )"""
         )
         connection.execute(
+            """CREATE TABLE IF NOT EXISTS planner_google_accounts (
+                google_sub TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                profile_id TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                created_at DOUBLE PRECISION NOT NULL
+            )"""
+        )
+        connection.execute(
             """CREATE TABLE IF NOT EXISTS planner_chat_messages (
                 id TEXT PRIMARY KEY,
                 sender_profile_id TEXT NOT NULL,
@@ -167,6 +190,108 @@ def initialize_planner_database(backup=False):
         connection.commit()
     finally:
         connection.close()
+
+
+def read_google_account(google_sub, email, backup=False):
+    initialize_planner_database(backup)
+    connection = connect_planner_database(backup)
+    try:
+        row = execute_planner_query(
+            connection,
+            """SELECT google_sub, email, profile_id, display_name, created_at
+               FROM planner_google_accounts
+               WHERE google_sub = ? OR email = ?
+               ORDER BY CASE WHEN google_sub = ? THEN 0 ELSE 1 END
+               LIMIT 1""",
+            (google_sub, email, google_sub),
+        ).fetchone()
+    finally:
+        connection.close()
+    if row is None:
+        return None
+    return {
+        "googleSub": row[0],
+        "email": row[1],
+        "profileId": row[2],
+        "displayName": row[3],
+        "createdAt": row[4],
+    }
+
+
+def save_google_account(account, backup=False):
+    initialize_planner_database(backup)
+    connection = connect_planner_database(backup)
+    try:
+        database_url = BACKUP_DATABASE_URL if backup else DATABASE_URL
+        connection.execute("BEGIN" if database_url else "BEGIN IMMEDIATE")
+        execute_planner_query(
+            connection,
+            """INSERT INTO planner_google_accounts
+               (google_sub, email, profile_id, display_name, created_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(google_sub) DO UPDATE SET
+                   email=excluded.email, display_name=excluded.display_name""",
+            (
+                account["googleSub"],
+                account["email"],
+                account["profileId"],
+                account["displayName"],
+                account["createdAt"],
+            ),
+        )
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def ensure_google_account(google_sub, email, display_name):
+    account = None
+    for backup in (False, True):
+        stored_account = read_google_account(google_sub, email, backup=backup)
+        if stored_account is None:
+            continue
+        if stored_account["googleSub"] != google_sub:
+            raise ValueError("This email is already linked to a different Google account.")
+        if account is None or not backup:
+            account = stored_account
+
+    now = time.time()
+    if account is None:
+        account = {
+            "googleSub": google_sub,
+            "email": email,
+            "profileId": secrets.token_urlsafe(24),
+            "displayName": display_name,
+            "createdAt": now,
+        }
+    else:
+        account = {**account, "email": email, "displayName": display_name}
+
+    for backup in (True, False):
+        save_google_account(account, backup=backup)
+
+    profile = read_profile_record(account["profileId"])
+    if profile is None:
+        profile = read_profile_record(account["profileId"], backup=True)
+    if profile is None:
+        username = re.sub(r"[^A-Za-z0-9_.-]", "", display_name).lower()[:24]
+        if len(username) < 2:
+            username = re.sub(r"[^A-Za-z0-9_.-]", "", email.split("@", 1)[0]).lower()[:24]
+        if len(username) < 2:
+            username = f"member{secrets.token_hex(3)}"
+        profile = {
+            "profileId": account["profileId"],
+            "username": username,
+            "avatarData": "",
+            "bio": "",
+            "updatedAt": now,
+        }
+    for backup in (True, False):
+        apply_profile_change(profile, backup=backup)
+    return account
 
 
 def read_profile_records(backup=False):
@@ -472,7 +597,10 @@ def read_chat_people(backup=False):
     try:
         rows = execute_planner_query(
             connection,
-            "SELECT profile_id, username FROM planner_profiles ORDER BY LOWER(username)",
+            """SELECT profiles.profile_id, profiles.username
+               FROM planner_profiles AS profiles
+               JOIN planner_google_accounts AS accounts ON accounts.profile_id = profiles.profile_id
+               ORDER BY LOWER(profiles.username)""",
         ).fetchall()
     finally:
         connection.close()
@@ -848,7 +976,8 @@ def admin_required():
         or not person["isAdmin"]
         or session.get("access_version") != person["accessVersion"]
     ):
-        session.clear()
+        for key in ("is_admin", "bootstrap_admin", "person_key", "display_name", "access_version"):
+            session.pop(key, None)
         return False
     return True
 
@@ -856,10 +985,8 @@ def admin_required():
 @app.after_request
 def prevent_admin_api_caching(response):
     if (
-        request.path.startswith("/api/admin/")
-        or request.path.startswith("/api/access/")
-        or request.path.startswith("/api/chat/")
-        or request.path == "/api/leaderboard"
+        request.path.startswith("/api/")
+        or request.path.startswith("/auth/")
     ):
         response.headers["Cache-Control"] = "no-store"
     return response
@@ -895,7 +1022,8 @@ def login_access_code():
         except Exception:
             app.logger.exception("Could not verify whether owner setup access is still available")
             return jsonify(error="Access-code sign-in is temporarily unavailable."), 503
-        session.clear()
+        for key in ("is_admin", "bootstrap_admin", "person_key", "display_name", "access_version"):
+            session.pop(key, None)
         session["is_admin"] = True
         session["bootstrap_admin"] = True
         session["display_name"] = "Site administrator"
@@ -919,7 +1047,8 @@ def login_access_code():
         return jsonify(error="Access-code sign-in is temporarily unavailable."), 503
     if row is None:
         return jsonify(error="That access code is not valid or has been disabled."), 401
-    session.clear()
+    for key in ("is_admin", "bootstrap_admin", "person_key", "display_name", "access_version"):
+        session.pop(key, None)
     session["person_key"] = row[0]
     session["display_name"] = row[1]
     session["is_admin"] = bool(row[2])
@@ -930,7 +1059,8 @@ def login_access_code():
 
 @app.post("/api/access/logout")
 def logout_access_code():
-    session.clear()
+    for key in ("is_admin", "bootstrap_admin", "person_key", "display_name", "access_version"):
+        session.pop(key, None)
     return jsonify(authenticated=False)
 
 
@@ -1225,6 +1355,8 @@ def admin_scores():
 
 @app.get("/api/profiles/<profile_id>")
 def get_profile(profile_id):
+    if profile_id != session.get("profile_id"):
+        return jsonify(error="You can only load the profile linked to your Google account."), 403
     if not profile_id or len(profile_id) > 100:
         return jsonify(error="Invalid profile ID."), 400
     try:
@@ -1251,6 +1383,8 @@ def save_profile():
     if not isinstance(payload, dict):
         return jsonify(error="A profile is required."), 400
     profile_id = payload.get("profileId")
+    if profile_id != session.get("profile_id"):
+        return jsonify(error="You can only update the profile linked to your Google account."), 403
     username = payload.get("username")
     avatar_data = payload.get("avatarData", "")
     bio = payload.get("bio", "")
@@ -1311,10 +1445,13 @@ def chat_people():
 
 @app.get("/api/chat/messages")
 def chat_messages():
-    profile_id = request.args.get("profileId", "")
+    profile_id = session.get("profile_id", "")
+    requested_profile_id = request.args.get("profileId")
     recipient_profile_id = request.args.get("with")
-    if not profile_id or len(profile_id) > 100:
-        return jsonify(error="Choose a valid chat profile."), 400
+    if not profile_id or len(profile_id) > 100 or (
+        requested_profile_id is not None and requested_profile_id != profile_id
+    ):
+        return jsonify(error="Your Google sign-in is not linked to this chat profile."), 403
     if recipient_profile_id is not None and (
         not recipient_profile_id or len(recipient_profile_id) > 100 or recipient_profile_id == profile_id
     ):
@@ -1355,11 +1492,17 @@ def send_chat_message():
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify(error="A chat message is required."), 400
-    profile_id = payload.get("profileId")
+    profile_id = session.get("profile_id", "")
+    requested_profile_id = payload.get("profileId")
     recipient_profile_id = payload.get("recipientProfileId", "")
     body = payload.get("body")
-    if not isinstance(profile_id, str) or not profile_id or len(profile_id) > 100:
-        return jsonify(error="Choose a valid chat profile."), 400
+    if (
+        not isinstance(profile_id, str)
+        or not profile_id
+        or len(profile_id) > 100
+        or (requested_profile_id is not None and requested_profile_id != profile_id)
+    ):
+        return jsonify(error="Your Google sign-in is not linked to this chat profile."), 403
     if not isinstance(recipient_profile_id, str) or len(recipient_profile_id) > 100:
         return jsonify(error="Choose a valid message recipient."), 400
     if recipient_profile_id == profile_id:
@@ -1437,9 +1580,16 @@ def update_presence():
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify(error="Presence data is required."), 400
-    profile_id = payload.get("profileId")
+    profile_id = session.get("profile_id", "")
+    requested_profile_id = payload.get("profileId")
     active = payload.get("active")
-    if not isinstance(profile_id, str) or not profile_id or len(profile_id) > 100 or not isinstance(active, bool):
+    if (
+        not isinstance(profile_id, str)
+        or not profile_id
+        or len(profile_id) > 100
+        or (requested_profile_id is not None and requested_profile_id != profile_id)
+        or not isinstance(active, bool)
+    ):
         return jsonify(error="Invalid presence data."), 400
 
     try:
@@ -1512,11 +1662,10 @@ def get_app_icon():
 
 @app.get("/service-worker.js")
 def get_service_worker():
-    source = """    const cacheName = "seven-diamond-shell-v6";
-const appShell = "/";
+    source = """    const cacheName = "seven-diamond-shell-v7";
 
 self.addEventListener("install", event => {
-    event.waitUntil(caches.open(cacheName).then(cache => cache.add(appShell)).then(() => self.skipWaiting()));
+    event.waitUntil(caches.open(cacheName).then(() => self.skipWaiting()));
 });
 
 self.addEventListener("activate", event => {
@@ -1531,10 +1680,7 @@ self.addEventListener("fetch", event => {
     if (event.request.method !== "GET" || requestUrl.origin !== self.location.origin || requestUrl.pathname.startsWith("/api/")) return;
     if (event.request.mode !== "navigate") return;
 
-    event.respondWith(fetch(event.request).then(response => {
-        if (response.ok) caches.open(cacheName).then(cache => cache.put(appShell, response.clone()));
-        return response;
-    }).catch(async () => (await caches.match(appShell)) || new Response("Open the planner while online once to enable offline access.", {
+    event.respondWith(fetch(event.request).catch(() => new Response("Connect to the internet and sign in with Google to open the planner.", {
         status: 503,
         headers: { "Content-Type": "text/plain; charset=utf-8" }
     })));
@@ -1546,9 +1692,140 @@ self.addEventListener("fetch", event => {
     )
 
 
+def google_login_page(error=""):
+    message = {
+        "setup": "Google sign-in is not configured yet. Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to the Render service.",
+        "denied": "Google sign-in was cancelled.",
+        "failed": "Google sign-in could not be completed. Please try again.",
+    }.get(error, "")
+    message_html = f'<p class="message" role="status">{message}</p>' if message else ""
+    button_label = "Continue with Google" if GOOGLE_LOGIN_CONFIGURED else "Google sign-in setup required"
+    return Response(
+        f"""<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#142759">
+    <title>Sign in | 7-Diamond</title>
+    <style>
+        * {{ box-sizing: border-box; }}
+        body {{ min-height: 100vh; display: grid; place-items: center; margin: 0; padding: 24px; color: #20243a; background: linear-gradient(135deg, #0d1945, #203b82 55%, #102458); font-family: "Avenir Next", "Trebuchet MS", sans-serif; }}
+        main {{ width: min(100%, 430px); padding: 38px; border: 1px solid #d8b15f; border-radius: 12px; background: #fffdf7; box-shadow: 0 25px 75px rgb(4 12 38 / 36%); text-align: center; }}
+        .mark {{ color: #142759; font-size: 13px; font-weight: 800; letter-spacing: 2px; }}
+        h1 {{ margin: 25px 0 8px; color: #142759; font-family: Georgia, "Times New Roman", serif; }}
+        p {{ color: #727387; font-size: 14px; line-height: 1.55; }}
+        .google-button {{ display: flex; min-height: 48px; align-items: center; justify-content: center; gap: 12px; margin-top: 24px; border: 1px solid #d5c79f; border-radius: 6px; color: #20243a; background: white; font-size: 14px; font-weight: 700; text-decoration: none; }}
+        .google-button:hover {{ background: #f5f6fa; }}
+        .google-g {{ color: #4285f4; font-size: 19px; font-weight: 800; }}
+        .message {{ margin: 16px 0 0; color: #a34646; }}
+        .setup {{ font-size: 12px; }}
+    </style>
+</head>
+<body>
+    <main>
+        <div class="mark">7-DIAMOND PLANNER</div>
+        <h1>Sign in to continue</h1>
+        <p>Use your Google account to open the shared planner. Each verified Google account has one planner profile.</p>
+        <a class="google-button" href="/auth/google/login"><span class="google-g" aria-hidden="true">G</span>{button_label}</a>
+        {message_html}
+        {('<p class="setup">The site owner needs to finish Google sign-in setup in Render before login can work.</p>' if not GOOGLE_LOGIN_CONFIGURED else '')}
+    </main>
+</body>
+</html>""",
+        status=503 if error == "setup" else 200,
+        mimetype="text/html",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.before_request
+def require_google_account():
+    public_endpoints = {
+        "home",
+        "google_login",
+        "google_callback",
+        "google_logout",
+        "health_check",
+        "get_app_manifest",
+        "get_app_icon",
+        "get_service_worker",
+    }
+    if request.endpoint in public_endpoints:
+        return None
+    if isinstance(session.get("google_sub"), str) and session.get("profile_id"):
+        return None
+    if request.path.startswith("/api/"):
+        return jsonify(error="Sign in with Google to continue."), 401
+    return redirect(url_for("home"))
+
+
+@app.get("/auth/google/login")
+def google_login():
+    if not GOOGLE_LOGIN_CONFIGURED:
+        return google_login_page("setup")
+    redirect_uri = url_for("google_callback", _external=True)
+    return google.authorize_redirect(redirect_uri)
+
+
+@app.get("/auth/google/callback")
+def google_callback():
+    if not GOOGLE_LOGIN_CONFIGURED:
+        return google_login_page("setup")
+    try:
+        token = google.authorize_access_token()
+        userinfo = token.get("userinfo")
+        if not isinstance(userinfo, dict):
+            userinfo = google.parse_id_token(token)
+        if not isinstance(userinfo, dict) or userinfo.get("email_verified") is not True:
+            return google_login_page("failed"), 401
+        google_sub = userinfo.get("sub")
+        email = userinfo.get("email")
+        display_name = userinfo.get("name") or email
+        if not isinstance(google_sub, str) or not google_sub:
+            return google_login_page("failed"), 401
+        if not isinstance(email, str) or "@" not in email:
+            return google_login_page("failed"), 401
+        if not isinstance(display_name, str) or not display_name.strip():
+            display_name = email.split("@", 1)[0]
+        account = ensure_google_account(google_sub, email.strip().casefold(), display_name.strip())
+    except ValueError as error:
+        app.logger.info("Rejected Google account sign-in: %s", error)
+        return google_login_page("failed"), 409
+    except Exception:
+        app.logger.exception("Google sign-in failed")
+        return google_login_page("failed"), 401
+
+    session.clear()
+    session.permanent = True
+    session["google_sub"] = account["googleSub"]
+    session["google_email"] = account["email"]
+    session["google_display_name"] = account["displayName"]
+    session["profile_id"] = account["profileId"]
+    return redirect(url_for("home"))
+
+
+@app.get("/auth/google/logout")
+def google_logout():
+    session.clear()
+    return redirect(url_for("home"))
+
+
+@app.get("/api/auth/session")
+def google_session():
+    return jsonify(
+        authenticated=True,
+        email=session.get("google_email", ""),
+        displayName=session.get("google_display_name", ""),
+        profileId=session.get("profile_id", ""),
+    )
+
+
 @app.route("/")
 def home():
-    return """<!doctype html>
+    if not session.get("google_sub") or not session.get("profile_id"):
+        return google_login_page(request.args.get("error", ""))
+    page = """<!doctype html>
 <html lang="en">
 <head>
     <meta charset="utf-8">
@@ -1784,22 +2061,6 @@ def home():
             color: var(--muted);
             font-size: 12px;
             line-height: 1.45;
-        }
-
-        #welcome-form {
-            display: grid;
-            grid-template-columns: minmax(0, 1fr) minmax(132px, auto);
-            align-items: end;
-            gap: 16px;
-        }
-
-        #welcome-form .field { min-width: 0; margin: 0; }
-
-        #welcome-form button {
-            width: auto;
-            min-width: 132px;
-            margin: 0;
-            padding: 0 18px;
         }
 
         label {
@@ -2304,10 +2565,6 @@ def home():
             .form-panel { padding: 27px 22px; }
         }
 
-        @media (max-width: 720px) {
-            #welcome-form { grid-template-columns: minmax(0, 1fr); gap: 14px; }
-            #welcome-form button { width: 100%; }
-        }
         @media (min-width: 481px) and (max-width: 760px) {
             .profile-form { grid-template-columns: 160px minmax(0, 1fr); gap: 18px; }
         }
@@ -2339,16 +2596,10 @@ def home():
                     <span class="panel-stud panel-stud--tr" aria-hidden="true"></span>
                     <span class="panel-stud panel-stud--bl" aria-hidden="true"></span>
                     <span class="panel-stud panel-stud--br" aria-hidden="true"></span>
-                    <h2 class="panel-heading" id="form-title">Let’s get acquainted</h2>
-                    <p class="panel-copy">Enter your details to get started.</p>
+                    <h2 class="panel-heading" id="form-title">Your account is ready</h2>
+                    <p class="panel-copy" id="signed-in-account"></p>
                     <div class="regal-divider" aria-hidden="true"><span></span></div>
-                    <form id="welcome-form">
-                        <div class="field">
-                            <label for="full-name">Your name</label>
-                            <input id="full-name" name="full_name" type="text" autocomplete="name" placeholder="Hazel Valencia" maxlength="60" required>
-                        </div>
-                        <button type="submit">Continue</button>
-                    </form>
+                    <button id="open-planner" type="button">Open planner</button>
                 </div>
             </section>
 
@@ -2370,6 +2621,7 @@ def home():
                         <button class="settings-button" id="install-button" type="button">Install app</button>
                         <button class="settings-button" id="admin-button" type="button">Admin</button>
                         <button class="settings-button" id="settings-button" type="button">Settings</button>
+                        <button class="settings-button" id="account-sign-out" type="button">Sign out</button>
                     </div>
                 </div>
 
@@ -2479,7 +2731,7 @@ def home():
                     <section class="chat-panel" id="chat-panel" role="tabpanel" aria-labelledby="chat-tab" hidden>
                         <h2>Chat</h2>
                         <p class="chat-intro">Choose Public group chat to message everyone, or select a profile for a private conversation.</p>
-                        <p class="chat-privacy-note"><strong>Privacy note:</strong> profiles are not verified. Anyone with the planner link may impersonate a profile and access private conversations. Do not share sensitive information.</p>
+                        <p class="chat-privacy-note"><strong>Privacy note:</strong> private conversations are tied to the Google account you sign in with, but messages are not end-to-end encrypted. Do not share highly sensitive information.</p>
                         <div class="chat-controls">
                             <label for="chat-conversation">Conversation</label>
                             <select id="chat-conversation">
@@ -2578,7 +2830,7 @@ def home():
                 <h2 id="install-heading">Install 7-Diamond</h2>
                 <button class="quiet-button" id="install-close" type="button">Close</button>
             </div>
-            <p class="dialog-copy">Install this app for quick access. Open it online once first; the planner shell and saved schedule are then available offline on this device. Offline changes sync when you reconnect.</p>
+            <p class="dialog-copy">Install this app for quick access. You need an internet connection and Google sign-in to open it. If you go offline while the planner is open, your changes are queued on this device until you reconnect.</p>
             <button class="dialog-done" id="install-confirm" type="button" hidden>Install app</button>
             <ol class="install-help" id="install-help">
                 <li><strong>Android / Chrome:</strong> use the browser menu, then choose “Install app” or “Add to Home screen”.</li>
@@ -2586,7 +2838,7 @@ def home():
                 <li><strong>Computer:</strong> in Chrome or Edge, use the install icon in the address bar or the browser menu.</li>
             </ol>
         </dialog>
-        <footer>Anyone with this link can view and edit the schedule; the admin panel requires a passcode.</footer>
+        <footer>Sign in with Google to use the planner; admin tools also require an admin passcode.</footer>
     </div>
     <script>
         const legacyWeekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
@@ -2596,7 +2848,6 @@ def home():
         const storageKey = "seven-diamond-planner-v1";
         const changeQueueKey = `${storageKey}-pending`;
         const profileStorageKey = "seven-diamond-profile-v1";
-        const profileIdStorageKey = "seven-diamond-profile-id";
         const presencePreferenceKey = "seven-diamond-show-active";
         const page = document.querySelector(".page");
         const welcomeView = document.getElementById("welcome-view");
@@ -2608,7 +2859,6 @@ def home():
         const chatPanel = document.getElementById("chat-panel");
         const plannerStatus = document.getElementById("planner-status");
         const profileStatus = document.getElementById("profile-status");
-        const fullName = document.getElementById("full-name");
         const settingsDialog = document.getElementById("settings-dialog");
         const adminDialog = document.getElementById("admin-dialog");
         const adminLoginForm = document.getElementById("admin-login-form");
@@ -3058,20 +3308,7 @@ def home():
             return globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
         }
 
-        function getOrCreateProfileId() {
-            try {
-                let profileId = localStorage.getItem(profileIdStorageKey);
-                if (!profileId) {
-                    profileId = makeId();
-                    localStorage.setItem(profileIdStorageKey, profileId);
-                }
-                return profileId;
-            } catch {
-                return makeId();
-            }
-        }
-
-        const currentProfileId = getOrCreateProfileId();
+        const currentProfileId = window.PLANNER_ACCOUNT.profileId;
         let showInOnlineList = true;
         let currentProfile = { profileId: currentProfileId, username: "", avatarData: "", bio: "" };
         let profileNeedsSync = false;
@@ -3742,26 +3979,13 @@ def home():
             entrance.onfinish = () => { transitionRunning = false; };
         }
 
-        document.getElementById("welcome-form").addEventListener("submit", (event) => {
-            event.preventDefault();
-            if (!event.currentTarget.reportValidity()) return;
-            if (transitionRunning) return;
-
-            transitionRunning = true;
-            const firstName = fullName.value.trim().split(/\\s+/)[0];
-            if (window.matchMedia("(prefers-reduced-motion: reduce)").matches || typeof welcomeView.animate !== "function") {
-                openSchedule(firstName);
-                return;
-            }
-
-            const exit = welcomeView.animate(
-                [
-                    { opacity: 1, transform: "translateY(0)" },
-                    { opacity: 0, transform: "translateY(-8px)" }
-                ],
-                { duration: 160, easing: "ease-in", fill: "forwards" }
-            );
-            exit.onfinish = () => openSchedule(firstName);
+        document.getElementById("signed-in-account").textContent = `Signed in as ${window.PLANNER_ACCOUNT.email}`;
+        document.getElementById("open-planner").addEventListener("click", () => {
+            const displayName = window.PLANNER_ACCOUNT.displayName || window.PLANNER_ACCOUNT.email.split("@")[0];
+            openSchedule(displayName.split(/\\s+/)[0]);
+        });
+        document.getElementById("account-sign-out").addEventListener("click", () => {
+            window.location.assign("/auth/google/logout");
         });
 
         document.getElementById("schedule-tab").addEventListener("click", () => switchPlannerView("schedule"));
@@ -3993,6 +4217,19 @@ def home():
     </script>
 </body>
 </html>"""
+    account_json = json.dumps(
+        {
+            "email": session.get("google_email", ""),
+            "displayName": session.get("google_display_name", ""),
+            "profileId": session["profile_id"],
+        }
+    ).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    page = page.replace(
+        "    <script>\n        const legacyWeekdays",
+        f"    <script>window.PLANNER_ACCOUNT = {account_json};</script>\n"
+        "    <script>\n        const legacyWeekdays",
+    )
+    return Response(page, mimetype="text/html", headers={"Cache-Control": "no-store"})
 
 
 if __name__ == "__main__":

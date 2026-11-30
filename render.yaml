@@ -13,5 +13,9 @@ services:
         sync: false
       - key: ADMIN_PASSCODE
         sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
       - key: FLASK_SECRET_KEY
         generateValue: true
