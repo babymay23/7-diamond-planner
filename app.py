@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from authlib.integrations.flask_client import OAuth
-from flask import Flask, Response, jsonify, request, session
+from flask import Flask, Response, jsonify, redirect, request, session, url_for
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
@@ -1730,6 +1730,7 @@ def google_login_page(error=""):
         <a class="google-button" href="/auth/google/login"><span class="google-g" aria-hidden="true">G</span>{button_label}</a>
         {message_html}
         {('<p class="setup">The site owner needs to finish Google sign-in setup in Render before login can work.</p>' if not GOOGLE_LOGIN_CONFIGURED else '')}
+        <p class="setup"><a href="/privacy">Privacy policy</a></p>
     </main>
 </body>
 </html>""",
@@ -1750,6 +1751,7 @@ def require_google_account():
         "get_app_manifest",
         "get_app_icon",
         "get_service_worker",
+        "privacy_policy",
     }
     if request.endpoint in public_endpoints:
         return None
@@ -1818,6 +1820,47 @@ def google_session():
         email=session.get("google_email", ""),
         displayName=session.get("google_display_name", ""),
         profileId=session.get("profile_id", ""),
+    )
+
+
+@app.get("/privacy")
+def privacy_policy():
+    return Response(
+        """<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#142759">
+    <title>Privacy Policy | 7-Diamond Planner</title>
+    <style>
+        body { margin: 0; padding: 32px 18px; color: #20243a; background: #f5f6fa; font-family: Arial, sans-serif; line-height: 1.65; }
+        main { max-width: 760px; margin: 0 auto; padding: 28px; border-radius: 12px; background: white; }
+        h1, h2 { color: #142759; }
+        a { color: #3156d8; }
+    </style>
+</head>
+<body>
+    <main>
+        <h1>7-Diamond Planner Privacy Policy</h1>
+        <p>Last updated: November 30, 2026</p>
+        <p>This policy explains how the 7-Diamond Planner handles information when you sign in and use the planner.</p>
+        <h2>Information used</h2>
+        <p>When you sign in with Google, the planner receives your Google account identifier, verified email address, and basic profile name. The planner uses these details to authenticate you, keep one planner profile for each Google account, and show your profile to other signed-in participants. The planner does not receive or store your Google password.</p>
+        <p>Information you or other participants add may include calendar events and images, to-do items, profile details and photos, chat messages, online-presence status, and scoreboard changes.</p>
+        <h2>How information is used and shared</h2>
+        <p>Information is used to provide sign-in, the shared planner, chat, presence, and scoreboard features. Calendar items, to-do items, and the public chat are shared with signed-in participants. Profile and leaderboard details are visible according to the planner’s features. Direct chat is visible to its participants and is not end-to-end encrypted.</p>
+        <p>Planner information is stored in the service’s shared databases and may be kept in a backup database. The browser may also store planner data and pending offline changes on that device. The service does not sell personal information or use it for advertising.</p>
+        <h2>Retention and choices</h2>
+        <p>Information remains in the planner until it is removed by a planner administrator or service operator. The planner does not currently provide self-service account deletion. Contact the service owner to request account or data removal. Backups and browser-local copies may persist until they are refreshed or cleared.</p>
+        <h2>Contact</h2>
+        <p>For privacy questions or removal requests, contact <a href="mailto:dlsreb22@gmail.com">dlsreb22@gmail.com</a>.</p>
+        <p><a href="/">Return to 7-Diamond Planner</a></p>
+    </main>
+</body>
+</html>""",
+        mimetype="text/html",
+        headers={"Cache-Control": "public, max-age=3600"},
     )
 
 
