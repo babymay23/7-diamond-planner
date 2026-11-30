@@ -347,6 +347,31 @@ def read_scoreboard(backup=False):
     }
 
 
+def read_public_leaderboard(backup=False):
+    initialize_planner_database(backup)
+    connection = connect_planner_database(backup)
+    try:
+        scores = execute_planner_query(
+            connection,
+            """SELECT p.person_key, p.display_name, COALESCE(SUM(e.points_delta), 0)
+               FROM planner_people p
+               LEFT JOIN planner_score_events e ON e.person_key = p.person_key
+               WHERE p.is_active = 1
+               GROUP BY p.person_key, p.display_name
+               ORDER BY COALESCE(SUM(e.points_delta), 0) DESC, LOWER(p.display_name)""",
+        ).fetchall()
+        revision = execute_planner_query(
+            connection,
+            "SELECT revision FROM planner_revision WHERE id = 1",
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    return {
+        "scores": [{"personName": row[1], "points": row[2]} for row in scores],
+        "revision": revision,
+    }
+
+
 def read_person_points(person_key, backup=False):
     initialize_planner_database(backup)
     connection = connect_planner_database(backup)
@@ -713,6 +738,30 @@ def change_shared_planner():
     return jsonify(revision=revision, backupRevision=_last_backup_revision)
 
 
+@app.get("/api/leaderboard")
+def public_leaderboard():
+    try:
+        primary = read_public_leaderboard()
+        try:
+            backup = read_public_leaderboard(backup=True)
+        except Exception:
+            app.logger.exception("Could not read the backup public leaderboard")
+            return jsonify(primary)
+        if backup["revision"] > primary["revision"]:
+            backup["source"] = "backup"
+            return jsonify(backup)
+        return jsonify(primary)
+    except Exception:
+        app.logger.exception("Could not read the primary public leaderboard; trying backup")
+        try:
+            leaderboard = read_public_leaderboard(backup=True)
+            leaderboard["source"] = "backup"
+            return jsonify(leaderboard)
+        except Exception:
+            app.logger.exception("Primary and backup public leaderboards are unavailable")
+            return jsonify(error="The public leaderboard is temporarily unavailable."), 503
+
+
 def admin_required():
     if session.get("is_admin") is not True:
         return False
@@ -739,7 +788,7 @@ def admin_required():
 
 @app.after_request
 def prevent_admin_api_caching(response):
-    if request.path.startswith("/api/admin/") or request.path.startswith("/api/my/") or request.path.startswith("/api/access/"):
+    if request.path.startswith("/api/admin/") or request.path.startswith("/api/my/") or request.path.startswith("/api/access/") or request.path == "/api/leaderboard":
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -1779,8 +1828,17 @@ def home():
         .presence-avatar { display: grid; width: 23px; height: 23px; flex: 0 0 23px; place-items: center; overflow: hidden; clip-path: polygon(50% 0, 83% 13%, 100% 40%, 87% 78%, 50% 100%, 13% 78%, 0 40%, 17% 13%); color: var(--ink); background: var(--gold); font-size: 9px; font-weight: 700; }
         .presence-avatar img { width: 100%; height: 100%; object-fit: cover; }
 
-        .tasks-panel[hidden], .profile-panel[hidden] { display: none; }
+        .tasks-panel[hidden], .profile-panel[hidden], .leaderboard-panel[hidden] { display: none; }
         .tasks-panel .planner-section { min-height: 330px; }
+        .leaderboard-panel { min-height: 330px; padding: 28px 30px 34px; border-top: 1px solid var(--line); color: var(--ink); background: linear-gradient(145deg, var(--ivory), #f8f1e3); }
+        .leaderboard-panel h2 { margin: 0; color: var(--blue-deep); font-family: Georgia, "Times New Roman", serif; font-size: 24px; }
+        .leaderboard-intro { margin: 6px 0 18px; color: var(--muted); font-size: 13px; }
+        .public-score-list { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
+        .public-score-list li { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; align-items: center; gap: 12px; min-height: 52px; padding: 9px 4px; border-top: 1px solid var(--line); }
+        .public-score-rank { color: var(--gold); font-weight: 800; }
+        .public-score-name { overflow-wrap: anywhere; color: var(--blue-deep); font-weight: 700; }
+        .public-score-total { color: #287044; font-weight: 700; }
+        .leaderboard-status { min-height: 20px; margin: 12px 0 0; color: var(--muted); font-size: 13px; }
         .profile-panel { padding: 28px 30px 34px; border-top: 1px solid var(--line); color: var(--ink); background: linear-gradient(145deg, var(--ivory), #f8f1e3); }
         .profile-panel h2 { margin: 0; color: var(--blue-deep); font-family: Georgia, "Times New Roman", serif; font-size: 24px; }
         .profile-intro { margin: 6px 0 22px; color: var(--muted); font-size: 13px; }
@@ -2046,7 +2104,7 @@ def home():
             .inline-editor .quiet-button { width: 100%; }
             .planner-actions { width: 100%; justify-content: space-between; }
             .presence-strip { align-items: start; flex-direction: column; gap: 8px; }
-            .profile-panel { padding: 20px 16px 23px; }
+            .profile-panel, .leaderboard-panel { padding: 20px 16px 23px; }
             .profile-form { grid-template-columns: 1fr; }
             .profile-photo-column { justify-items: start; }
             .profile-photo-avatar { width: 120px; }
@@ -2141,6 +2199,7 @@ def home():
                         <nav class="workspace-tabs" role="tablist" aria-label="Planner views">
                             <button class="workspace-tab" id="schedule-tab" type="button" role="tab" aria-selected="true" aria-controls="schedule-panel">Calendar</button>
                             <button class="workspace-tab" id="tasks-tab" type="button" role="tab" aria-selected="false" aria-controls="tasks-panel">To-do list</button>
+                            <button class="workspace-tab" id="leaderboard-tab" type="button" role="tab" aria-selected="false" aria-controls="leaderboard-panel">Leaderboard</button>
                             <button class="workspace-tab" id="profile-tab" type="button" role="tab" aria-selected="false" aria-controls="profile-panel">Profile</button>
                         </nav>
                         <button class="settings-button" id="my-points-button" type="button">My points</button>
@@ -2246,6 +2305,12 @@ def home():
                                 </div>
                             </div>
                         </form>
+                    </section>
+                    <section class="leaderboard-panel" id="leaderboard-panel" role="tabpanel" aria-labelledby="leaderboard-tab" hidden>
+                        <h2>Kindness leaderboard</h2>
+                        <p class="leaderboard-intro">Current totals for active members. This read-only leaderboard is public; point changes and account management remain admin-only.</p>
+                        <ol class="public-score-list" id="public-score-list"></ol>
+                        <p class="leaderboard-status" id="leaderboard-status" role="status" aria-live="polite"></p>
                     </section>
                 </div>
                 <p class="status" id="planner-status" role="status" aria-live="polite">Connecting to the shared schedule...</p>
@@ -2375,6 +2440,7 @@ def home():
         const schedulePanel = document.getElementById("schedule-panel");
         const tasksPanel = document.getElementById("tasks-panel");
         const profilePanel = document.getElementById("profile-panel");
+        const leaderboardPanel = document.getElementById("leaderboard-panel");
         const plannerStatus = document.getElementById("planner-status");
         const profileStatus = document.getElementById("profile-status");
         const fullName = document.getElementById("full-name");
@@ -3005,6 +3071,40 @@ def home():
                 : "";
         }
 
+        async function refreshPublicLeaderboard() {
+            const list = document.getElementById("public-score-list");
+            const status = document.getElementById("leaderboard-status");
+            status.textContent = "Loading leaderboard...";
+            try {
+                const response = await fetch("/api/leaderboard", { cache: "no-store" });
+                const result = await response.json();
+                if (!response.ok) throw new Error(result.error || "The leaderboard could not be loaded.");
+                list.replaceChildren();
+                if (!result.scores.length) {
+                    list.append(makeEmptyMessage("No active members have been added yet."));
+                }
+                result.scores.forEach((score, index) => {
+                    const row = document.createElement("li");
+                    const rank = document.createElement("span");
+                    const name = document.createElement("span");
+                    const total = document.createElement("strong");
+                    rank.className = "public-score-rank";
+                    rank.textContent = `#${index + 1}`;
+                    name.className = "public-score-name";
+                    name.textContent = score.personName;
+                    total.className = "public-score-total";
+                    total.textContent = `${score.points} ${score.points === 1 ? "point" : "points"}`;
+                    row.append(rank, name, total);
+                    list.append(row);
+                });
+                status.textContent = result.source === "backup"
+                    ? "Showing the latest available backup totals."
+                    : "Leaderboard is up to date.";
+            } catch (error) {
+                status.textContent = error.message || "The leaderboard is temporarily unavailable.";
+            }
+        }
+
         function renderAdminPeople(people) {
             adminPeople = people;
             const roster = document.getElementById("admin-roster");
@@ -3389,17 +3489,23 @@ def home():
         function switchPlannerView(view) {
             const showProfile = view === "profile";
             const showTasks = view === "tasks";
-            schedulePanel.hidden = showProfile || showTasks;
+            const showLeaderboard = view === "leaderboard";
+            schedulePanel.hidden = showProfile || showTasks || showLeaderboard;
             tasksPanel.hidden = showProfile || !showTasks;
             profilePanel.hidden = !showProfile;
-            document.getElementById("schedule-tab").setAttribute("aria-selected", String(!showProfile && !showTasks));
+            leaderboardPanel.hidden = !showLeaderboard;
+            document.getElementById("schedule-tab").setAttribute("aria-selected", String(!showProfile && !showTasks && !showLeaderboard));
             document.getElementById("tasks-tab").setAttribute("aria-selected", String(showTasks));
+            document.getElementById("leaderboard-tab").setAttribute("aria-selected", String(showLeaderboard));
             document.getElementById("profile-tab").setAttribute("aria-selected", String(showProfile));
             if (showProfile) {
                 renderProfileForm();
                 document.getElementById("profile-username").focus();
             } else if (showTasks) {
                 document.getElementById("task-title").focus();
+            } else if (showLeaderboard) {
+                refreshPublicLeaderboard();
+                document.getElementById("leaderboard-tab").focus();
             } else {
                 document.getElementById("selected-day-heading").focus();
             }
@@ -3458,6 +3564,7 @@ def home():
 
         document.getElementById("schedule-tab").addEventListener("click", () => switchPlannerView("schedule"));
         document.getElementById("tasks-tab").addEventListener("click", () => switchPlannerView("tasks"));
+        document.getElementById("leaderboard-tab").addEventListener("click", () => switchPlannerView("leaderboard"));
         document.getElementById("profile-tab").addEventListener("click", () => switchPlannerView("profile"));
         document.getElementById("calendar-previous").addEventListener("click", () => changeCalendarMonth(-1));
         document.getElementById("calendar-next").addEventListener("click", () => changeCalendarMonth(1));
