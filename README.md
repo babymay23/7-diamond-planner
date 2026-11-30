@@ -29,10 +29,16 @@ Each browser can save a shared username, short bio, and profile photo. Profile c
 
 Settings lets each browser hide its profile from the online list. Profiles are identified per browser, so a person using multiple devices may appear as more than one profile.
 
+## Chat
+
+The Chat tab has a public group conversation and direct conversations with saved profiles. Messages are stored in the shared databases; the view refreshes while open and shows the latest 100 messages in the selected conversation. Chat requires an internet connection.
+
+Direct conversations are selected by profile ID, but planner profiles are not authenticated. Anyone with the public link can impersonate a profile or access its direct conversation through the chat API. Treat these as informal messages only; do not send private or sensitive information.
+
 The Admin button opens a panel protected by access codes. Use `ADMIN_PASSCODE` as the private owner/setup code, then add at least one named admin from the roster. The setup code can no longer start a new session after a named admin exists; the current setup session remains available until you sign out or it expires. Add classmates from the roster as members or admins. Members do not receive an access code. A new code is generated and shown once only when someone is added as an admin or promoted to admin; promoting a member replaces any previous code. Demoting an admin invalidates their code, and only admins can regenerate admin codes. Share admin codes privately. Admins can add or subtract up to 100 points for roster members and optionally record a note. The public Leaderboard tab shows active members' names and current point totals without showing point-change notes or granting point editing. The full roster and history remain admin-only. Sessions expire after eight hours.
 
 ## Availability and data retention
 
 Render Free services can spin down after inactivity, so the first visit after a long idle period may take about a minute. Each Neon Free project has a 1 GB limit and no scheduled backups. Two projects protect against a single database failure, but they still share the same provider account. Browser-local copies can also be removed if that browser's site data is cleared. No free setup can guarantee data will never be deleted; keep independent exports if the schedule is important.
 
-Anyone with the public service URL can view and edit the shared schedule, including its event images, and view the public leaderboard. Keep admin access codes private: anyone who obtains one can manage the roster and scoreboard. The schedule and leaderboard are intentionally public; admin APIs enforce access on the server.
+Anyone with the public service URL can view and edit the shared schedule, including its event images, use the public group chat, and view the public leaderboard. Keep admin access codes private: anyone who obtains one can manage the roster and scoreboard. The schedule, group chat, and leaderboard are intentionally public; admin APIs enforce access on the server.

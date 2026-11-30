@@ -110,6 +110,16 @@ def initialize_planner_database(backup=False):
             )"""
         )
         connection.execute(
+            """CREATE TABLE IF NOT EXISTS planner_chat_messages (
+                id TEXT PRIMARY KEY,
+                sender_profile_id TEXT NOT NULL,
+                sender_name TEXT NOT NULL,
+                recipient_profile_id TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL,
+                created_at DOUBLE PRECISION NOT NULL
+            )"""
+        )
+        connection.execute(
             """CREATE TABLE IF NOT EXISTS planner_presence (
                 profile_id TEXT PRIMARY KEY,
                 last_seen DOUBLE PRECISION NOT NULL
@@ -456,6 +466,82 @@ def apply_profile_change(profile, backup=False):
         connection.close()
 
 
+def read_chat_people(backup=False):
+    initialize_planner_database(backup)
+    connection = connect_planner_database(backup)
+    try:
+        rows = execute_planner_query(
+            connection,
+            "SELECT profile_id, username FROM planner_profiles ORDER BY LOWER(username)",
+        ).fetchall()
+    finally:
+        connection.close()
+    return [{"profileId": row[0], "username": row[1]} for row in rows]
+
+
+def read_chat_messages(profile_id, recipient_profile_id=None, backup=False):
+    initialize_planner_database(backup)
+    connection = connect_planner_database(backup)
+    try:
+        if recipient_profile_id is None:
+            rows = execute_planner_query(
+                connection,
+                """SELECT id, sender_profile_id, sender_name, recipient_profile_id, body, created_at
+                   FROM planner_chat_messages
+                   WHERE recipient_profile_id = ''
+                   ORDER BY created_at DESC LIMIT 100""",
+            ).fetchall()
+        else:
+            rows = execute_planner_query(
+                connection,
+                """SELECT id, sender_profile_id, sender_name, recipient_profile_id, body, created_at
+                   FROM planner_chat_messages
+                   WHERE (sender_profile_id = ? AND recipient_profile_id = ?)
+                      OR (sender_profile_id = ? AND recipient_profile_id = ?)
+                   ORDER BY created_at DESC LIMIT 100""",
+                (profile_id, recipient_profile_id, recipient_profile_id, profile_id),
+            ).fetchall()
+    finally:
+        connection.close()
+    return [
+        {
+            "id": row[0],
+            "senderProfileId": row[1],
+            "senderName": row[2],
+            "recipientProfileId": row[3],
+            "body": row[4],
+            "createdAt": row[5],
+        }
+        for row in reversed(rows)
+    ]
+
+
+def apply_chat_message(message, backup=False):
+    initialize_planner_database(backup)
+    connection = connect_planner_database(backup)
+    try:
+        execute_planner_query(
+            connection,
+            """INSERT INTO planner_chat_messages
+               (id, sender_profile_id, sender_name, recipient_profile_id, body, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                message["id"],
+                message["senderProfileId"],
+                message["senderName"],
+                message["recipientProfileId"],
+                message["body"],
+                message["createdAt"],
+            ),
+        )
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
 def read_planner_snapshot(backup=False):
     initialize_planner_database(backup)
     state = {}
@@ -769,7 +855,12 @@ def admin_required():
 
 @app.after_request
 def prevent_admin_api_caching(response):
-    if request.path.startswith("/api/admin/") or request.path.startswith("/api/access/") or request.path == "/api/leaderboard":
+    if (
+        request.path.startswith("/api/admin/")
+        or request.path.startswith("/api/access/")
+        or request.path.startswith("/api/chat/")
+        or request.path == "/api/leaderboard"
+    ):
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -1194,6 +1285,123 @@ def save_profile():
         app.logger.exception("Backup updated, but primary profile save failed")
         return jsonify(profile=profile, source="backup"), 200
     return jsonify(profile=profile)
+
+
+@app.get("/api/chat/people")
+def chat_people():
+    try:
+        people = read_chat_people()
+        try:
+            backup_people = read_chat_people(backup=True)
+        except Exception:
+            app.logger.exception("Could not read the backup chat directory")
+        else:
+            by_id = {person["profileId"]: person for person in people}
+            by_id.update({person["profileId"]: person for person in backup_people})
+            people = sorted(by_id.values(), key=lambda person: person["username"].casefold())
+        return jsonify(people=people)
+    except Exception:
+        app.logger.exception("Could not read chat profiles; trying backup")
+        try:
+            return jsonify(people=read_chat_people(backup=True), source="backup")
+        except Exception:
+            app.logger.exception("Primary and backup chat directories are unavailable")
+            return jsonify(error="The chat directory is temporarily unavailable."), 503
+
+
+@app.get("/api/chat/messages")
+def chat_messages():
+    profile_id = request.args.get("profileId", "")
+    recipient_profile_id = request.args.get("with")
+    if not profile_id or len(profile_id) > 100:
+        return jsonify(error="Choose a valid chat profile."), 400
+    if recipient_profile_id is not None and (
+        not recipient_profile_id or len(recipient_profile_id) > 100 or recipient_profile_id == profile_id
+    ):
+        return jsonify(error="Choose a different profile for a private chat."), 400
+
+    try:
+        profile = read_profile_record(profile_id) or read_profile_record(profile_id, backup=True)
+        if profile is None:
+            return jsonify(error="Your profile is not available in the chat directory."), 404
+        if recipient_profile_id is not None:
+            recipient = read_profile_record(recipient_profile_id) or read_profile_record(
+                recipient_profile_id, backup=True
+            )
+            if recipient is None:
+                return jsonify(error="That profile is not available in the chat directory."), 404
+        primary_messages = read_chat_messages(profile_id, recipient_profile_id)
+        try:
+            backup_messages = read_chat_messages(profile_id, recipient_profile_id, backup=True)
+        except Exception:
+            app.logger.exception("Could not read backup chat history")
+            messages = primary_messages
+        else:
+            by_id = {message["id"]: message for message in primary_messages}
+            by_id.update({message["id"]: message for message in backup_messages})
+            messages = sorted(by_id.values(), key=lambda message: message["createdAt"])[-100:]
+        return jsonify(messages=messages)
+    except Exception:
+        app.logger.exception("Could not read chat history; trying backup")
+        try:
+            return jsonify(messages=read_chat_messages(profile_id, recipient_profile_id, backup=True), source="backup")
+        except Exception:
+            app.logger.exception("Primary and backup chat history are unavailable")
+            return jsonify(error="Chat messages are temporarily unavailable."), 503
+
+
+@app.post("/api/chat/messages")
+def send_chat_message():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error="A chat message is required."), 400
+    profile_id = payload.get("profileId")
+    recipient_profile_id = payload.get("recipientProfileId", "")
+    body = payload.get("body")
+    if not isinstance(profile_id, str) or not profile_id or len(profile_id) > 100:
+        return jsonify(error="Choose a valid chat profile."), 400
+    if not isinstance(recipient_profile_id, str) or len(recipient_profile_id) > 100:
+        return jsonify(error="Choose a valid message recipient."), 400
+    if recipient_profile_id == profile_id:
+        return jsonify(error="You cannot send a private message to your own profile."), 400
+    if not isinstance(body, str) or not body.strip() or len(body.strip()) > 1000:
+        return jsonify(error="Enter a message up to 1000 characters."), 400
+
+    try:
+        sender = read_profile_record(profile_id) or read_profile_record(profile_id, backup=True)
+        if sender is None:
+            return jsonify(error="Save your profile before sending a chat message."), 404
+        if recipient_profile_id:
+            recipient = read_profile_record(recipient_profile_id) or read_profile_record(
+                recipient_profile_id, backup=True
+            )
+            if recipient is None:
+                return jsonify(error="That profile is not available in the chat directory."), 404
+    except Exception:
+        app.logger.exception("Could not verify chat profile")
+        return jsonify(error="Chat profiles are temporarily unavailable."), 503
+
+    message = {
+        "id": secrets.token_urlsafe(18),
+        "senderProfileId": profile_id,
+        "senderName": sender["username"],
+        "recipientProfileId": recipient_profile_id,
+        "body": body.strip(),
+        "createdAt": time.time(),
+    }
+    if DATABASE_URL and not BACKUP_DATABASE_URL:
+        return jsonify(error="Configure BACKUP_DATABASE_URL before sending chat messages."), 503
+    try:
+        apply_chat_message(message, backup=True)
+    except Exception:
+        app.logger.exception("Chat backup write failed")
+        return jsonify(error="The backup could not save this message."), 503
+    try:
+        apply_chat_message(message)
+    except Exception:
+        app.logger.exception("Backup saved chat message, but primary write failed")
+        return jsonify(message=message, source="backup", warning="The primary database will be restored."), 201
+    return jsonify(message=message), 201
 
 
 @app.get("/api/presence")
@@ -1779,6 +1987,21 @@ def home():
         .public-score-name { overflow-wrap: anywhere; color: var(--blue-deep); font-weight: 700; }
         .public-score-total { color: #287044; font-weight: 700; }
         .leaderboard-status { min-height: 20px; margin: 12px 0 0; color: var(--muted); font-size: 13px; }
+        .chat-panel { padding: 28px 30px 34px; border-top: 1px solid var(--line); color: var(--ink); background: linear-gradient(145deg, var(--ivory), #f8f1e3); }
+        .chat-panel h2 { margin: 0; color: var(--blue-deep); font-family: Georgia, "Times New Roman", serif; font-size: 24px; }
+        .chat-intro, .chat-privacy-note { margin: 6px 0 16px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+        .chat-privacy-note { padding: 10px 12px; border-left: 3px solid var(--gold); background: #fff8e6; }
+        .chat-controls { display: grid; max-width: 420px; gap: 6px; margin-bottom: 14px; }
+        .chat-message-list { display: flex; min-height: 180px; max-height: 420px; flex-direction: column; gap: 10px; overflow: auto; margin: 0; padding: 14px; border: 1px solid var(--line); border-radius: 7px; background: #fffdf8; list-style: none; }
+        .chat-message { max-width: min(85%, 620px); padding: 9px 12px; border: 1px solid #e4dac2; border-radius: 9px 9px 9px 2px; background: white; overflow-wrap: anywhere; }
+        .chat-message.is-own { align-self: flex-end; border-color: #c9d2fa; border-radius: 9px 9px 2px 9px; background: #edf1ff; }
+        .chat-message-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; color: var(--blue-deep); font-size: 12px; }
+        .chat-message-heading time { color: var(--muted); font-size: 10px; font-weight: 400; }
+        .chat-message p { margin: 5px 0 0; white-space: pre-wrap; font-size: 13px; line-height: 1.45; }
+        .chat-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 10px; margin-top: 12px; }
+        .chat-form textarea { width: 100%; min-height: 76px; resize: vertical; padding: 10px 12px; border: 1px solid var(--line); border-radius: 5px; color: var(--ink); background: white; font: inherit; font-size: 14px; }
+        .chat-form .add-button { width: auto; min-width: 100px; }
+        .chat-status { min-height: 20px; margin: 10px 0 0; color: var(--muted); font-size: 12px; }
         .profile-panel { padding: 28px 30px 34px; border-top: 1px solid var(--line); color: var(--ink); background: linear-gradient(145deg, var(--ivory), #f8f1e3); }
         .profile-panel h2 { margin: 0; color: var(--blue-deep); font-family: Georgia, "Times New Roman", serif; font-size: 24px; }
         .profile-intro { margin: 6px 0 22px; color: var(--muted); font-size: 13px; }
@@ -2043,6 +2266,9 @@ def home():
             .planner-actions { width: 100%; justify-content: space-between; }
             .presence-strip { align-items: start; flex-direction: column; gap: 8px; }
             .profile-panel, .leaderboard-panel { padding: 20px 16px 23px; }
+            .chat-panel { padding: 20px 16px 23px; }
+            .chat-form { grid-template-columns: 1fr; }
+            .chat-form .add-button { width: 100%; }
             .profile-form { grid-template-columns: 1fr; }
             .profile-photo-column { justify-items: start; }
             .profile-photo-avatar { width: 120px; }
@@ -2138,6 +2364,7 @@ def home():
                             <button class="workspace-tab" id="schedule-tab" type="button" role="tab" aria-selected="true" aria-controls="schedule-panel">Calendar</button>
                             <button class="workspace-tab" id="tasks-tab" type="button" role="tab" aria-selected="false" aria-controls="tasks-panel">To-do list</button>
                             <button class="workspace-tab" id="leaderboard-tab" type="button" role="tab" aria-selected="false" aria-controls="leaderboard-panel">Leaderboard</button>
+                            <button class="workspace-tab" id="chat-tab" type="button" role="tab" aria-selected="false" aria-controls="chat-panel">Chat</button>
                             <button class="workspace-tab" id="profile-tab" type="button" role="tab" aria-selected="false" aria-controls="profile-panel">Profile</button>
                         </nav>
                         <button class="settings-button" id="install-button" type="button">Install app</button>
@@ -2248,6 +2475,23 @@ def home():
                         <p class="leaderboard-intro">Current totals for active members. This read-only leaderboard is public; point changes and account management remain admin-only.</p>
                         <ol class="public-score-list" id="public-score-list"></ol>
                         <p class="leaderboard-status" id="leaderboard-status" role="status" aria-live="polite"></p>
+                    </section>
+                    <section class="chat-panel" id="chat-panel" role="tabpanel" aria-labelledby="chat-tab" hidden>
+                        <h2>Chat</h2>
+                        <p class="chat-intro">Choose Public group chat to message everyone, or select a profile for a private conversation.</p>
+                        <p class="chat-privacy-note"><strong>Privacy note:</strong> profiles are not verified. Anyone with the planner link may impersonate a profile and access private conversations. Do not share sensitive information.</p>
+                        <div class="chat-controls">
+                            <label for="chat-conversation">Conversation</label>
+                            <select id="chat-conversation">
+                                <option value="">Public group chat</option>
+                            </select>
+                        </div>
+                        <ol class="chat-message-list" id="chat-message-list" aria-label="Chat messages" aria-live="polite"></ol>
+                        <form class="chat-form" id="chat-form">
+                            <textarea id="chat-message" name="message" maxlength="1000" placeholder="Write a message..." required></textarea>
+                            <button class="add-button" id="chat-send" type="submit">Send</button>
+                        </form>
+                        <p class="chat-status" id="chat-status" role="status" aria-live="polite"></p>
                     </section>
                 </div>
                 <p class="status" id="planner-status" role="status" aria-live="polite">Connecting to the shared schedule...</p>
@@ -2361,6 +2605,7 @@ def home():
         const tasksPanel = document.getElementById("tasks-panel");
         const profilePanel = document.getElementById("profile-panel");
         const leaderboardPanel = document.getElementById("leaderboard-panel");
+        const chatPanel = document.getElementById("chat-panel");
         const plannerStatus = document.getElementById("planner-status");
         const profileStatus = document.getElementById("profile-status");
         const fullName = document.getElementById("full-name");
@@ -2377,6 +2622,8 @@ def home():
         let scheduleImageData = "";
         let adminPeople = [];
         let deferredInstallPrompt = null;
+        let chatRefreshRunning = false;
+        let chatRefreshPending = false;
 
 
         function emptyPlanner() {
@@ -3023,6 +3270,91 @@ def home():
             }
         }
 
+        function renderChatMessages(messages) {
+            const list = document.getElementById("chat-message-list");
+            list.replaceChildren();
+            if (!messages.length) {
+                list.append(makeEmptyMessage("No messages yet. Start the conversation."));
+                return;
+            }
+            for (const message of messages) {
+                const row = document.createElement("li");
+                const heading = document.createElement("div");
+                const sender = document.createElement("strong");
+                const sentAt = document.createElement("time");
+                const body = document.createElement("p");
+                row.className = `chat-message${message.senderProfileId === currentProfileId ? " is-own" : ""}`;
+                heading.className = "chat-message-heading";
+                sender.textContent = message.senderProfileId === currentProfileId ? "You" : message.senderName;
+                sentAt.dateTime = new Date(message.createdAt * 1000).toISOString();
+                sentAt.textContent = new Date(message.createdAt * 1000).toLocaleString();
+                body.textContent = message.body;
+                heading.append(sender, sentAt);
+                row.append(heading, body);
+                list.append(row);
+            }
+            list.scrollTop = list.scrollHeight;
+        }
+
+        async function refreshChatPanel() {
+            if (chatPanel.hidden || !navigator.onLine) return;
+            if (chatRefreshRunning) {
+                chatRefreshPending = true;
+                return;
+            }
+            chatRefreshRunning = true;
+            const status = document.getElementById("chat-status");
+            const conversation = document.getElementById("chat-conversation");
+            status.textContent = "Refreshing chat...";
+            try {
+                const peopleResponse = await fetch("/api/chat/people", { cache: "no-store" });
+                const peopleResult = await peopleResponse.json();
+                if (!peopleResponse.ok) throw new Error(peopleResult.error || "The chat directory could not be loaded.");
+                const people = peopleResult.people.filter((person) => person.profileId !== currentProfileId);
+                const desiredOptions = [{ value: "", label: "Public group chat" }, ...people.map((person) => ({
+                    value: person.profileId,
+                    label: person.username
+                }))];
+                const directoryChanged = conversation.options.length !== desiredOptions.length
+                    || desiredOptions.some((option, index) => {
+                        const existing = conversation.options[index];
+                        return !existing || existing.value !== option.value || existing.textContent !== option.label;
+                    });
+                if (directoryChanged) {
+                    const selectedProfile = conversation.value;
+                    conversation.replaceChildren();
+                    for (const optionData of desiredOptions) {
+                        const option = document.createElement("option");
+                        option.value = optionData.value;
+                        option.textContent = optionData.label;
+                        conversation.append(option);
+                    }
+                    if ([...conversation.options].some((option) => option.value === selectedProfile)) {
+                        conversation.value = selectedProfile;
+                    }
+                }
+                const recipientProfileId = conversation.value;
+                const query = new URLSearchParams({ profileId: currentProfileId });
+                if (recipientProfileId) query.set("with", recipientProfileId);
+                const messagesResponse = await fetch(`/api/chat/messages?${query}`, { cache: "no-store" });
+                const messagesResult = await messagesResponse.json();
+                if (!messagesResponse.ok) throw new Error(messagesResult.error || "Messages could not be loaded.");
+                if (conversation.value !== recipientProfileId) return;
+                renderChatMessages(messagesResult.messages);
+                status.textContent = messagesResult.source === "backup"
+                    ? "Showing messages from the latest available backup."
+                    : `${recipientProfileId ? "Private conversation" : "Public group chat"} · latest 100 messages`;
+            } catch (error) {
+                status.textContent = error.message || "Chat is temporarily unavailable.";
+            } finally {
+                chatRefreshRunning = false;
+                if (chatRefreshPending && !chatPanel.hidden) {
+                    chatRefreshPending = false;
+                    window.setTimeout(refreshChatPanel, 0);
+                }
+            }
+        }
+
         function renderAdminPeople(people) {
             adminPeople = people;
             const roster = document.getElementById("admin-roster");
@@ -3354,13 +3686,16 @@ def home():
             const showProfile = view === "profile";
             const showTasks = view === "tasks";
             const showLeaderboard = view === "leaderboard";
-            schedulePanel.hidden = showProfile || showTasks || showLeaderboard;
+            const showChat = view === "chat";
+            schedulePanel.hidden = showProfile || showTasks || showLeaderboard || showChat;
             tasksPanel.hidden = showProfile || !showTasks;
             profilePanel.hidden = !showProfile;
             leaderboardPanel.hidden = !showLeaderboard;
-            document.getElementById("schedule-tab").setAttribute("aria-selected", String(!showProfile && !showTasks && !showLeaderboard));
+            chatPanel.hidden = !showChat;
+            document.getElementById("schedule-tab").setAttribute("aria-selected", String(!showProfile && !showTasks && !showLeaderboard && !showChat));
             document.getElementById("tasks-tab").setAttribute("aria-selected", String(showTasks));
             document.getElementById("leaderboard-tab").setAttribute("aria-selected", String(showLeaderboard));
+            document.getElementById("chat-tab").setAttribute("aria-selected", String(showChat));
             document.getElementById("profile-tab").setAttribute("aria-selected", String(showProfile));
             if (showProfile) {
                 renderProfileForm();
@@ -3370,6 +3705,9 @@ def home():
             } else if (showLeaderboard) {
                 refreshPublicLeaderboard();
                 document.getElementById("leaderboard-tab").focus();
+            } else if (showChat) {
+                refreshChatPanel();
+                document.getElementById("chat-message").focus();
             } else {
                 document.getElementById("selected-day-heading").focus();
             }
@@ -3429,7 +3767,45 @@ def home():
         document.getElementById("schedule-tab").addEventListener("click", () => switchPlannerView("schedule"));
         document.getElementById("tasks-tab").addEventListener("click", () => switchPlannerView("tasks"));
         document.getElementById("leaderboard-tab").addEventListener("click", () => switchPlannerView("leaderboard"));
+        document.getElementById("chat-tab").addEventListener("click", () => switchPlannerView("chat"));
         document.getElementById("profile-tab").addEventListener("click", () => switchPlannerView("profile"));
+        document.getElementById("chat-conversation").addEventListener("change", refreshChatPanel);
+        document.getElementById("chat-form").addEventListener("submit", async (event) => {
+            event.preventDefault();
+            const form = event.currentTarget;
+            if (!form.reportValidity()) return;
+            if (!navigator.onLine) {
+                document.getElementById("chat-status").textContent = "Connect to the internet to send chat messages.";
+                return;
+            }
+            const messageInput = document.getElementById("chat-message");
+            const sendButton = document.getElementById("chat-send");
+            const recipientProfileId = document.getElementById("chat-conversation").value;
+            sendButton.disabled = true;
+            document.getElementById("chat-status").textContent = "Sending message...";
+            try {
+                const response = await fetch("/api/chat/messages", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        profileId: currentProfileId,
+                        recipientProfileId,
+                        body: messageInput.value
+                    })
+                });
+                const result = await response.json();
+                if (!response.ok) throw new Error(result.error || "The message could not be sent.");
+                messageInput.value = "";
+                await refreshChatPanel();
+                document.getElementById("chat-status").textContent = result.warning
+                    ? result.warning
+                    : `Message sent to ${recipientProfileId ? "private chat" : "group chat"}.`;
+            } catch (error) {
+                document.getElementById("chat-status").textContent = error.message || "The message could not be sent.";
+            } finally {
+                sendButton.disabled = false;
+            }
+        });
         document.getElementById("calendar-previous").addEventListener("click", () => changeCalendarMonth(-1));
         document.getElementById("calendar-next").addEventListener("click", () => changeCalendarMonth(1));
         document.getElementById("calendar-today").addEventListener("click", () => {
@@ -3576,15 +3952,20 @@ def home():
                 refreshPresence();
             }
         }, 15000);
+        window.setInterval(() => {
+            if (document.visibilityState === "visible") refreshChatPanel();
+        }, 5000);
         window.addEventListener("focus", () => {
             refreshSharedPlanner();
             syncPresence();
             refreshPresence();
+            refreshChatPanel();
         });
         document.addEventListener("visibilitychange", () => {
             if (document.visibilityState === "visible") {
                 syncPresence();
                 refreshPresence();
+                refreshChatPanel();
             }
         });
         window.addEventListener("online", async () => {
@@ -3599,9 +3980,11 @@ def home():
             }
             await syncPresence();
             await refreshPresence();
+            await refreshChatPanel();
         });
         window.addEventListener("offline", () => {
             if (!scheduleView.hidden) plannerStatus.textContent = "Offline. Changes are saved on this device and will sync when reconnected.";
+            if (!chatPanel.hidden) document.getElementById("chat-status").textContent = "Chat needs an internet connection.";
         });
 
         if ("serviceWorker" in navigator && window.isSecureContext) {
