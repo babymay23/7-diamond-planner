@@ -24,7 +24,8 @@ DATABASE_URL = os.environ.get("DATABASE_URL")
 BACKUP_PLANNER_DATABASE = Path(os.environ.get("SEVEN_DIAMOND_BACKUP_DATABASE", Path(__file__).with_name("shared_planner.backup.sqlite3")))
 BACKUP_DATABASE_URL = os.environ.get("BACKUP_DATABASE_URL")
 ADMIN_PASSCODE = os.environ.get("ADMIN_PASSCODE")
-PLANNER_DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")
+LEGACY_WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")
+TASKS_DAY = "Tasks"
 PLANNER_COLLECTIONS = ("schedule", "tasks")
 PROFILE_USERNAME_PATTERN = re.compile(r"[\w.-]{2,24}", re.UNICODE)
 SCHEDULE_IMAGE_MAX_LENGTH = 2_000_000
@@ -81,6 +82,24 @@ def initialize_planner_database(backup=False):
                 revision INTEGER NOT NULL
             )"""
         )
+        today = datetime.now().date()
+        migrated_entries = 0
+        for weekday_index, weekday in enumerate(LEGACY_WEEKDAYS):
+            target_date = (today + timedelta(days=(weekday_index - today.weekday()) % 7)).isoformat()
+            migrated_entries += execute_planner_query(
+                connection,
+                "UPDATE planner_entries SET day = ? WHERE day = ? AND collection = 'schedule'",
+                (target_date, weekday),
+            ).rowcount
+            migrated_entries += execute_planner_query(
+                connection,
+                "UPDATE planner_entries SET day = ? WHERE day = ? AND collection = 'tasks'",
+                (TASKS_DAY, weekday),
+            ).rowcount
+        if migrated_entries:
+            connection.execute(
+                "UPDATE planner_revision SET revision = revision + 1 WHERE id = 1"
+            )
         connection.execute(
             """CREATE TABLE IF NOT EXISTS planner_profiles (
                 profile_id TEXT PRIMARY KEY,
@@ -433,7 +452,7 @@ def apply_profile_change(profile, backup=False):
 
 def read_planner_snapshot(backup=False):
     initialize_planner_database(backup)
-    state = {day: {collection: [] for collection in PLANNER_COLLECTIONS} for day in PLANNER_DAYS}
+    state = {}
     connection = connect_planner_database(backup)
     try:
         rows = execute_planner_query(
@@ -453,6 +472,7 @@ def read_planner_snapshot(backup=False):
             entry["imageData"] = image_data
         if collection == "tasks":
             entry["completed"] = bool(completed)
+        state.setdefault(day, {name: [] for name in PLANNER_COLLECTIONS})
         state[day][collection].append(entry)
 
     return state, revision
@@ -471,7 +491,7 @@ def restore_primary_snapshot(state, revision):
         execute_planner_query(connection, "DELETE FROM planner_presence")
         execute_planner_query(connection, "DELETE FROM planner_score_events")
         execute_planner_query(connection, "DELETE FROM planner_people")
-        for day in PLANNER_DAYS:
+        for day in state:
             for collection in PLANNER_COLLECTIONS:
                 for item in state[day][collection]:
                     completed = int(collection == "tasks" and item.get("completed") is True)
@@ -627,8 +647,14 @@ def change_shared_planner():
     action = payload.get("action")
     day = payload.get("day")
     collection = payload.get("collection")
-    if day not in PLANNER_DAYS or collection not in PLANNER_COLLECTIONS:
-        return jsonify(error="Choose a weekday and planner section."), 400
+    valid_day = day == TASKS_DAY if collection == "tasks" else False
+    if collection == "schedule" and isinstance(day, str):
+        try:
+            valid_day = datetime.strptime(day, "%Y-%m-%d").date().isoformat() == day
+        except ValueError:
+            valid_day = False
+    if not valid_day or collection not in PLANNER_COLLECTIONS:
+        return jsonify(error="Choose a calendar date or the to-do list."), 400
     if action not in ("upsert", "remove"):
         return jsonify(error="Unknown planner change."), 400
 
@@ -646,10 +672,16 @@ def change_shared_planner():
             return jsonify(error="Enter a title up to 90 characters."), 400
         if not isinstance(time, str):
             return jsonify(error="Choose a valid time."), 400
-        try:
-            datetime.strptime(time, "%H:%M")
-        except ValueError:
-            return jsonify(error="Choose a valid time."), 400
+        if collection == "schedule":
+            try:
+                datetime.strptime(time, "%H:%M")
+            except ValueError:
+                return jsonify(error="Choose a valid time."), 400
+        elif time:
+            try:
+                datetime.strptime(time, "%H:%M")
+            except ValueError:
+                return jsonify(error="Choose a valid optional task time."), 400
         if not isinstance(image_data, str) or len(image_data) > SCHEDULE_IMAGE_MAX_LENGTH:
             return jsonify(error="Schedule images must be smaller than 1.5 MB after resizing."), 400
         if image_data and not image_data.startswith(
@@ -1283,7 +1315,7 @@ def get_app_icon():
 
 @app.get("/service-worker.js")
 def get_service_worker():
-    source = """const cacheName = "seven-diamond-shell-v5";
+    source = """    const cacheName = "seven-diamond-shell-v6";
 const appShell = "/";
 
 self.addEventListener("install", event => {
@@ -1747,7 +1779,8 @@ def home():
         .presence-avatar { display: grid; width: 23px; height: 23px; flex: 0 0 23px; place-items: center; overflow: hidden; clip-path: polygon(50% 0, 83% 13%, 100% 40%, 87% 78%, 50% 100%, 13% 78%, 0 40%, 17% 13%); color: var(--ink); background: var(--gold); font-size: 9px; font-weight: 700; }
         .presence-avatar img { width: 100%; height: 100%; object-fit: cover; }
 
-        .profile-panel[hidden] { display: none; }
+        .tasks-panel[hidden], .profile-panel[hidden] { display: none; }
+        .tasks-panel .planner-section { min-height: 330px; }
         .profile-panel { padding: 28px 30px 34px; border-top: 1px solid var(--line); color: var(--ink); background: linear-gradient(145deg, var(--ivory), #f8f1e3); }
         .profile-panel h2 { margin: 0; color: var(--blue-deep); font-family: Georgia, "Times New Roman", serif; font-size: 24px; }
         .profile-intro { margin: 6px 0 22px; color: var(--muted); font-size: 13px; }
@@ -1787,40 +1820,52 @@ def home():
             box-shadow: 0 25px 75px rgb(4 12 38 / 36%), inset 0 1px white;
         }
 
-        .day-tabs {
-            display: grid;
-            grid-template-columns: repeat(5, minmax(0, 1fr));
-            gap: 8px;
-            padding: 18px 22px 16px;
+        .calendar-toolbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            padding: 16px 22px;
             border-bottom: 1px solid #e4dac2;
             background: linear-gradient(110deg, #fffdf7, #f8f1e1);
         }
 
-        .day-tab {
-            display: grid;
+        .calendar-toolbar h2 {
+            margin: 0 auto 0 4px;
+            color: var(--blue-deep);
+            font-family: Georgia, "Times New Roman", serif;
+            font-size: 20px;
+        }
+
+        .calendar-nav { width: auto; min-width: 38px; min-height: 38px; margin: 0; padding: 0 10px; }
+        .calendar-today { width: auto; min-height: 38px; margin: 0; padding: 0 12px; }
+        .calendar-weekdays, .calendar-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
+        .calendar-weekdays { padding: 8px 18px 0; color: var(--muted); text-align: center; }
+        .calendar-weekdays span { padding: 6px 0; font-size: 11px; font-weight: 700; }
+        .calendar-grid { gap: 5px; padding: 8px 18px 18px; }
+        .calendar-date {
+            position: relative;
+            display: flex;
             width: 100%;
-            min-height: 58px;
-            justify-items: start;
-            gap: 3px;
+            min-height: 62px;
+            flex-direction: column;
+            align-items: flex-start;
+            justify-content: flex-start;
+            gap: 5px;
             margin: 0;
-            padding: 9px 12px;
+            padding: 8px;
             border: 1px solid #e7dfcf;
             border-radius: 5px;
-            color: #676a7a;
-            background: linear-gradient(145deg, #fffefa, #f2ecdf);
+            color: #45495c;
+            background: #fffefa;
             text-align: left;
         }
-
-        .day-tab:hover { border-color: var(--gold); color: var(--blue-deep); background: #fff8e6; }
-        .day-tab[aria-selected="true"] {
-            border-color: #b38c42;
-            color: #19244c;
-            background: linear-gradient(145deg, #f6e7bc, #d8b15f);
-            box-shadow: inset 0 1px rgb(255 255 255 / 70%), 0 3px 9px rgb(84 61 18 / 13%);
-        }
-
-        .day-short { font-size: 10px; font-weight: 700; }
-        .day-full { font-size: 14px; }
+        .calendar-date:hover { border-color: var(--gold); background: #fff8e6; }
+        .calendar-date[aria-pressed="true"] { border-color: #b38c42; color: #19244c; background: linear-gradient(145deg, #f6e7bc, #d8b15f); }
+        .calendar-date.is-outside-month { color: #a7a5a0; background: #f7f5ef; }
+        .calendar-date[aria-current="date"] .calendar-date-number { font-weight: 800; text-decoration: underline; text-underline-offset: 3px; }
+        .calendar-date-number { font-size: 13px; }
+        .calendar-event-count { color: var(--blue-deep); font-size: 10px; font-weight: 700; }
 
         .day-summary {
             display: flex;
@@ -1835,11 +1880,7 @@ def home():
         .day-summary p { margin: 5px 0 0; color: var(--muted); font-size: 13px; }
         .day-count { white-space: nowrap; }
 
-        .planner-columns {
-            display: grid;
-            grid-template-columns: minmax(0, 1.15fr) minmax(0, .85fr);
-            border-top: 1px solid var(--line);
-        }
+        .planner-columns { display: grid; grid-template-columns: minmax(0, 1fr); border-top: 1px solid var(--line); }
 
         .planner-section { min-width: 0; padding: 24px 26px 28px; background: linear-gradient(165deg, #fffefa, #fbf7ee); }
         .planner-section + .planner-section { border-left: 1px solid var(--line); }
@@ -1940,7 +1981,9 @@ def home():
 
         .inline-editor input { min-height: 36px; padding: 0 8px; font-size: 12px; }
         .inline-editor .quiet-button { min-height: 36px; }
+        .inline-editor.task-editor { grid-template-columns: minmax(0, 1fr) auto auto; }
         .schedule-add-form { grid-template-columns: minmax(0, 1fr) 116px minmax(150px, auto) auto; }
+        .task-add-form { grid-template-columns: minmax(0, 1fr) auto; }
         .schedule-image-field input { min-height: 42px; padding: 8px; font-size: 11px; }
         .schedule-image-preview { max-width: 100%; max-height: 110px; margin-top: 7px; border-radius: 5px; object-fit: contain; }
         .event-image { display: block; max-width: min(100%, 300px); max-height: 190px; margin-top: 8px; border: 1px solid var(--line); border-radius: 6px; object-fit: contain; }
@@ -1983,9 +2026,13 @@ def home():
             .planner-title { align-items: start; flex-direction: column; gap: 16px; }
             .planner-heading { font-size: 34px; }
             .workspace-tabs { width: 100%; }
-            .day-tabs { gap: 4px; padding: 12px 10px; }
-            .day-tab { min-height: 55px; justify-items: center; padding: 7px 2px; }
-            .day-full { font-size: 11px; }
+            .calendar-toolbar { gap: 6px; padding: 12px 10px; }
+            .calendar-toolbar h2 { font-size: 18px; }
+            .calendar-weekdays { padding-right: 8px; padding-left: 8px; }
+            .calendar-grid { gap: 3px; padding: 7px 8px 12px; }
+            .calendar-date { min-height: 48px; align-items: center; gap: 3px; padding: 6px 2px; }
+            .calendar-date-number { font-size: 12px; }
+            .calendar-event-count { font-size: 9px; }
             .day-summary { align-items: start; padding: 17px 16px; }
             .day-count { max-width: 115px; text-align: right; white-space: normal; }
             .planner-section { padding: 20px 16px 23px; }
@@ -2086,13 +2133,14 @@ def home():
             <section class="schedule-view" id="schedule-view" aria-labelledby="planner-heading" hidden>
                 <div class="planner-title">
                     <div>
-                        <p class="section-kicker">WEEKDAY PLANNER</p>
-                        <h1 class="planner-heading" id="planner-heading" tabindex="-1">Your schedule</h1>
+                        <p class="section-kicker">CALENDAR + TO-DO LIST</p>
+                        <h1 class="planner-heading" id="planner-heading" tabindex="-1">Your planner</h1>
                         <p class="planner-greeting" id="planner-greeting"></p>
                     </div>
                     <div class="planner-actions">
                         <nav class="workspace-tabs" role="tablist" aria-label="Planner views">
-                            <button class="workspace-tab" id="schedule-tab" type="button" role="tab" aria-selected="true" aria-controls="schedule-panel">Schedule</button>
+                            <button class="workspace-tab" id="schedule-tab" type="button" role="tab" aria-selected="true" aria-controls="schedule-panel">Calendar</button>
+                            <button class="workspace-tab" id="tasks-tab" type="button" role="tab" aria-selected="false" aria-controls="tasks-panel">To-do list</button>
                             <button class="workspace-tab" id="profile-tab" type="button" role="tab" aria-selected="false" aria-controls="profile-panel">Profile</button>
                         </nav>
                         <button class="settings-button" id="my-points-button" type="button">My points</button>
@@ -2109,18 +2157,21 @@ def home():
 
                 <div class="planner-board">
                     <div id="schedule-panel" role="tabpanel" aria-labelledby="schedule-tab">
-                    <div class="day-tabs" role="tablist" aria-label="Choose a weekday">
-                        <button class="day-tab" type="button" role="tab" aria-selected="true" data-day="Monday"><span class="day-short">MON</span><span class="day-full">Monday</span></button>
-                        <button class="day-tab" type="button" role="tab" aria-selected="false" data-day="Tuesday"><span class="day-short">TUE</span><span class="day-full">Tuesday</span></button>
-                        <button class="day-tab" type="button" role="tab" aria-selected="false" data-day="Wednesday"><span class="day-short">WED</span><span class="day-full">Wednesday</span></button>
-                        <button class="day-tab" type="button" role="tab" aria-selected="false" data-day="Thursday"><span class="day-short">THU</span><span class="day-full">Thursday</span></button>
-                        <button class="day-tab" type="button" role="tab" aria-selected="false" data-day="Friday"><span class="day-short">FRI</span><span class="day-full">Friday</span></button>
+                    <div class="calendar-toolbar" aria-label="Calendar navigation">
+                        <button class="settings-button calendar-nav" id="calendar-previous" type="button" aria-label="Previous month">‹</button>
+                        <h2 id="calendar-month-heading"></h2>
+                        <button class="settings-button calendar-today" id="calendar-today" type="button">Today</button>
+                        <button class="settings-button calendar-nav" id="calendar-next" type="button" aria-label="Next month">›</button>
                     </div>
+                    <div class="calendar-weekdays" aria-hidden="true">
+                        <span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span>
+                    </div>
+                    <div class="calendar-grid" id="calendar-grid" role="grid" aria-label="Choose a date"></div>
 
                     <div class="day-summary">
                         <div>
-                            <h2 id="selected-day-heading">Monday</h2>
-                            <p>Plan your schedule and tasks for this day.</p>
+                            <h2 id="selected-day-heading"></h2>
+                            <p>Add events for the selected date. Your to-do list is separate.</p>
                         </div>
                         <p class="day-count" id="day-count" aria-live="polite"></p>
                     </div>
@@ -2128,7 +2179,7 @@ def home():
                     <div class="planner-columns">
                         <section class="planner-section" aria-labelledby="schedule-section-title">
                             <div class="section-title-row">
-                                <div><h3 id="schedule-section-title">Schedule</h3><p>Add timed events to your day.</p></div>
+                                <div><h3 id="schedule-section-title">Schedule</h3><p>Add timed events to this date.</p></div>
                                 <span class="section-number" id="schedule-count"></span>
                             </div>
                             <form class="add-form schedule-add-form" id="schedule-form">
@@ -2149,27 +2200,24 @@ def home():
                             </form>
                             <ol class="entry-list" id="schedule-list" aria-label="Scheduled events"></ol>
                         </section>
-
+                    </div>
+                    </div>
+                    <section class="tasks-panel" id="tasks-panel" role="tabpanel" aria-labelledby="tasks-tab" hidden>
                         <section class="planner-section" aria-labelledby="tasks-section-title">
                             <div class="section-title-row">
-                                <div><h3 id="tasks-section-title">To-do list</h3><p>Keep track of timed tasks.</p></div>
+                                <div><h3 id="tasks-section-title">To-do list</h3><p>Keep track of tasks separately from calendar events.</p></div>
                                 <span class="section-number" id="tasks-count"></span>
                             </div>
-                            <form class="add-form" id="task-form">
+                            <form class="add-form task-add-form" id="task-form">
                                 <div class="add-field">
                                     <label for="task-title">Task</label>
                                     <input id="task-title" name="title" type="text" maxlength="90" placeholder="Send the project notes" required>
                                 </div>
-                                <div class="add-field">
-                                    <label for="task-time">Time</label>
-                                    <input id="task-time" name="time" type="time" required>
-                                </div>
-                                <button class="add-button" type="submit">+ Add</button>
+                                <button class="add-button" type="submit">+ Add task</button>
                             </form>
                             <ul class="entry-list" id="task-list" aria-label="To-do items"></ul>
                         </section>
-                    </div>
-                    </div>
+                    </section>
                     <section class="profile-panel" id="profile-panel" role="tabpanel" aria-labelledby="profile-tab" hidden>
                         <h2 id="profile-heading">Profile</h2>
                         <p class="profile-intro">Your username and picture are visible to people using this planner link.</p>
@@ -2312,7 +2360,10 @@ def home():
         <footer>Anyone with this link can view and edit the schedule; the admin panel requires a passcode.</footer>
     </div>
     <script>
-        const weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
+        const legacyWeekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
+        const tasksDay = "Tasks";
+        const now = new Date();
+        const todayKey = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
         const storageKey = "seven-diamond-planner-v1";
         const changeQueueKey = `${storageKey}-pending`;
         const profileStorageKey = "seven-diamond-profile-v1";
@@ -2322,6 +2373,7 @@ def home():
         const welcomeView = document.getElementById("welcome-view");
         const scheduleView = document.getElementById("schedule-view");
         const schedulePanel = document.getElementById("schedule-panel");
+        const tasksPanel = document.getElementById("tasks-panel");
         const profilePanel = document.getElementById("profile-panel");
         const plannerStatus = document.getElementById("planner-status");
         const profileStatus = document.getElementById("profile-status");
@@ -2334,7 +2386,8 @@ def home():
         const myPointsLoginForm = document.getElementById("my-points-login-form");
         const installDialog = document.getElementById("install-dialog");
         const showActiveCheckbox = document.getElementById("show-active");
-        let selectedDay = "Monday";
+        let selectedDate = todayKey;
+        let calendarMonth = new Date(now.getFullYear(), now.getMonth(), 1);
         let editingEntry = null;
         let transitionRunning = false;
         let scheduleImageData = "";
@@ -2343,16 +2396,45 @@ def home():
 
 
         function emptyPlanner() {
-            return Object.fromEntries(weekdays.map((day) => [day, { schedule: [], tasks: [] }]));
+            return { [selectedDate]: { schedule: [], tasks: [] }, [tasksDay]: { schedule: [], tasks: [] } };
+        }
+
+        function dateKey(date) {
+            return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+        }
+
+        function nextOccurrenceOfWeekday(dayName) {
+            const weekdayIndex = legacyWeekdays.indexOf(dayName);
+            const current = new Date(`${todayKey}T12:00:00`);
+            const daysAhead = (weekdayIndex - ((current.getDay() + 6) % 7) + 7) % 7;
+            current.setDate(current.getDate() + daysAhead);
+            return dateKey(current);
+        }
+
+        function normalizePlannerDay(day, collection) {
+            if (collection === "tasks") return tasksDay;
+            return legacyWeekdays.includes(day) ? nextOccurrenceOfWeekday(day) : day;
+        }
+
+        function normalizePlanner(state) {
+            const normalized = emptyPlanner();
+            if (!state || typeof state !== "object") return normalized;
+            for (const [day, sections] of Object.entries(state)) {
+                if (!sections || typeof sections !== "object") continue;
+                const scheduleDay = normalizePlannerDay(day, "schedule");
+                if (/^\\d{4}-\\d{2}-\\d{2}$/.test(scheduleDay) || legacyWeekdays.includes(day)) {
+                    if (!normalized[scheduleDay]) normalized[scheduleDay] = { schedule: [], tasks: [] };
+                    if (Array.isArray(sections.schedule)) normalized[scheduleDay].schedule.push(...sections.schedule);
+                }
+                if (Array.isArray(sections.tasks)) normalized[tasksDay].tasks.push(...sections.tasks);
+            }
+            return normalized;
         }
 
         function loadLegacyPlanner() {
             try {
                 const saved = JSON.parse(localStorage.getItem(storageKey) || "{}");
-                return Object.fromEntries(weekdays.map((day) => [day, {
-                    schedule: Array.isArray(saved[day]?.schedule) ? saved[day].schedule : [],
-                    tasks: Array.isArray(saved[day]?.tasks) ? saved[day].tasks : []
-                }]));
+                return normalizePlanner(saved);
             } catch {
                 return emptyPlanner();
             }
@@ -2366,13 +2448,15 @@ def home():
         let flushingChanges = false;
 
         function hasPlannerEntries(state) {
-            return weekdays.some((day) => state[day].schedule.length || state[day].tasks.length);
+            return Object.values(state).some((day) => day.schedule.length || day.tasks.length);
         }
 
         function loadPendingChanges() {
             try {
                 const changes = JSON.parse(localStorage.getItem(changeQueueKey) || "[]");
-                return Array.isArray(changes) ? changes : [];
+                return Array.isArray(changes)
+                    ? changes.map((change) => ({ ...change, day: normalizePlannerDay(change.day, change.collection) }))
+                    : [];
             } catch {
                 return [];
             }
@@ -2435,9 +2519,9 @@ def home():
                 if (shared.revision === 0 && !migrationRunning && hasPlannerEntries(legacyPlanner)) {
                     migrationRunning = true;
                     try {
-                        for (const day of weekdays) {
+                        for (const [day, sections] of Object.entries(legacyPlanner)) {
                             for (const collection of ["schedule", "tasks"]) {
-                                for (const item of legacyPlanner[day][collection]) {
+                                for (const item of sections[collection]) {
                                     const migration = await fetch("/api/planner/change", {
                                         method: "POST",
                                         headers: { "Content-Type": "application/json" },
@@ -2460,7 +2544,7 @@ def home():
                 }
 
                 if (force ? shared.revision >= plannerRevision : shared.revision > plannerRevision) {
-                    planner = shared.state;
+                    planner = normalizePlanner(shared.state);
                     plannerRevision = shared.revision;
                     savePlannerCache();
                     if (!scheduleView.hidden && !editingEntry) renderDay();
@@ -2522,18 +2606,21 @@ def home():
 
         function makeEditor(entry, collection) {
             const form = document.createElement("form");
-            form.className = "inline-editor";
+            form.className = collection === "tasks" ? "inline-editor task-editor" : "inline-editor";
             const title = document.createElement("input");
             title.type = "text";
             title.value = entry.title;
             title.maxLength = 90;
             title.required = true;
             title.setAttribute("aria-label", "Edit title");
-            const time = document.createElement("input");
-            time.type = "time";
-            time.value = entry.time;
-            time.required = true;
-            time.setAttribute("aria-label", "Edit time");
+            let time = null;
+            if (collection === "schedule") {
+                time = document.createElement("input");
+                time.type = "time";
+                time.value = entry.time;
+                time.required = true;
+                time.setAttribute("aria-label", "Edit time");
+            }
             const save = document.createElement("button");
             save.type = "submit";
             save.className = "quiet-button";
@@ -2542,19 +2629,22 @@ def home():
                 editingEntry = null;
                 renderDay();
             });
-            form.append(title, time, save, cancel);
+            form.append(title);
+            if (time) form.append(time);
+            form.append(save, cancel);
             form.addEventListener("submit", (event) => {
                 event.preventDefault();
-                const items = planner[selectedDay][collection];
+                const day = collection === "tasks" ? tasksDay : selectedDate;
+                const items = planner[day][collection];
                 const current = items.find((item) => item.id === entry.id);
                 if (current) {
                     current.title = title.value.trim();
-                    current.time = time.value;
+                    if (time) current.time = time.value;
                     editingEntry = null;
                     renderDay();
                     savePlanner({
                         action: "upsert",
-                        day: selectedDay,
+                        day,
                         collection,
                         item: { ...current }
                     });
@@ -2572,7 +2662,7 @@ def home():
                     renderDay();
                 }),
                 makeButton("Remove", "quiet-button remove", `Remove ${entry.title}`, () => {
-                    const day = selectedDay;
+                    const day = collection === "tasks" ? tasksDay : selectedDate;
                     planner[day][collection] = planner[day][collection]
                         .filter((item) => item.id !== entry.id);
                     renderDay();
@@ -2591,7 +2681,7 @@ def home():
 
         function renderSchedule() {
             const list = document.getElementById("schedule-list");
-            const entries = [...planner[selectedDay].schedule].sort((first, second) => first.time.localeCompare(second.time));
+            const entries = [...ensurePlannerDay(selectedDate).schedule].sort((first, second) => first.time.localeCompare(second.time));
             list.replaceChildren();
             document.getElementById("schedule-count").textContent = `${entries.length} ${entries.length === 1 ? "event" : "events"}`;
             if (!entries.length) list.append(makeEmptyMessage("No events yet. Add one above."));
@@ -2622,7 +2712,10 @@ def home():
 
         function renderTasks() {
             const list = document.getElementById("task-list");
-            const entries = [...planner[selectedDay].tasks].sort((first, second) => first.time.localeCompare(second.time));
+            const entries = [...planner[tasksDay].tasks].sort((first, second) => {
+                if (Boolean(first.completed) !== Boolean(second.completed)) return Number(first.completed) - Number(second.completed);
+                return first.title.localeCompare(second.title);
+            });
             list.replaceChildren();
             document.getElementById("tasks-count").textContent = `${entries.length} ${entries.length === 1 ? "task" : "tasks"}`;
             if (!entries.length) list.append(makeEmptyMessage("No tasks yet. Add one above."));
@@ -2643,7 +2736,7 @@ def home():
                         renderDay();
                         savePlanner({
                             action: "upsert",
-                            day: selectedDay,
+                            day: tasksDay,
                             collection: "tasks",
                             item: { ...entry }
                         });
@@ -2653,21 +2746,79 @@ def home():
                     const title = document.createElement("strong");
                     title.textContent = entry.title;
                     copy.append(title);
-                    item.append(check, makeTimeLabel(entry.time), copy, makeEntryActions(entry, "tasks"));
+                    item.append(check, copy, makeEntryActions(entry, "tasks"));
                 }
                 list.append(item);
             }
         }
 
+        function ensurePlannerDay(day) {
+            if (!planner[day]) planner[day] = { schedule: [], tasks: [] };
+            return planner[day];
+        }
+
+        function renderCalendar() {
+            const monthHeading = document.getElementById("calendar-month-heading");
+            const grid = document.getElementById("calendar-grid");
+            monthHeading.textContent = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" }).format(calendarMonth);
+            grid.replaceChildren();
+
+            const firstOfMonth = new Date(calendarMonth.getFullYear(), calendarMonth.getMonth(), 1);
+            const gridStart = new Date(firstOfMonth);
+            gridStart.setDate(gridStart.getDate() - firstOfMonth.getDay());
+            const todayDate = dateKey(new Date());
+            for (let index = 0; index < 42; index += 1) {
+                const date = new Date(gridStart);
+                date.setDate(gridStart.getDate() + index);
+                const key = dateKey(date);
+                const events = planner[key]?.schedule || [];
+                const button = document.createElement("button");
+                button.type = "button";
+                button.className = "calendar-date";
+                if (date.getMonth() !== calendarMonth.getMonth()) button.classList.add("is-outside-month");
+                button.setAttribute("role", "gridcell");
+                button.setAttribute("aria-pressed", String(key === selectedDate));
+                button.setAttribute("aria-label", `${new Intl.DateTimeFormat(undefined, { dateStyle: "full" }).format(date)}, ${events.length} ${events.length === 1 ? "event" : "events"}`);
+                if (key === todayDate) button.setAttribute("aria-current", "date");
+                const dayNumber = document.createElement("span");
+                dayNumber.className = "calendar-date-number";
+                dayNumber.textContent = String(date.getDate());
+                button.append(dayNumber);
+                if (events.length) {
+                    const eventCount = document.createElement("span");
+                    eventCount.className = "calendar-event-count";
+                    eventCount.textContent = `${events.length} ${events.length === 1 ? "event" : "events"}`;
+                    button.append(eventCount);
+                }
+                button.addEventListener("click", () => {
+                    selectedDate = key;
+                    calendarMonth = new Date(date.getFullYear(), date.getMonth(), 1);
+                    editingEntry = null;
+                    renderDay();
+                });
+                grid.append(button);
+            }
+        }
+
+        function changeCalendarMonth(amount) {
+            const selected = new Date(`${selectedDate}T12:00:00`);
+            const targetMonth = new Date(calendarMonth.getFullYear(), calendarMonth.getMonth() + amount, 1);
+            const lastDay = new Date(targetMonth.getFullYear(), targetMonth.getMonth() + 1, 0).getDate();
+            selected.setFullYear(targetMonth.getFullYear(), targetMonth.getMonth(), Math.min(selected.getDate(), lastDay));
+            selectedDate = dateKey(selected);
+            calendarMonth = targetMonth;
+            editingEntry = null;
+            renderDay();
+        }
+
         function renderDay() {
-            document.getElementById("selected-day-heading").textContent = selectedDay;
-            document.querySelectorAll(".day-tab").forEach((tab) => {
-                tab.setAttribute("aria-selected", String(tab.dataset.day === selectedDay));
-            });
-            const day = planner[selectedDay];
-            const eventLabel = day.schedule.length === 1 ? "event" : "events";
-            const taskLabel = day.tasks.length === 1 ? "task" : "tasks";
-            document.getElementById("day-count").textContent = `${day.schedule.length} ${eventLabel} · ${day.tasks.length} ${taskLabel}`;
+            const selected = new Date(`${selectedDate}T12:00:00`);
+            const day = ensurePlannerDay(selectedDate);
+            document.getElementById("selected-day-heading").textContent = new Intl.DateTimeFormat(undefined, {
+                weekday: "long", month: "long", day: "numeric", year: "numeric"
+            }).format(selected);
+            document.getElementById("day-count").textContent = `${day.schedule.length} ${day.schedule.length === 1 ? "event" : "events"}`;
+            renderCalendar();
             renderSchedule();
             renderTasks();
         }
@@ -3237,13 +3388,18 @@ def home():
 
         function switchPlannerView(view) {
             const showProfile = view === "profile";
-            schedulePanel.hidden = showProfile;
+            const showTasks = view === "tasks";
+            schedulePanel.hidden = showProfile || showTasks;
+            tasksPanel.hidden = showProfile || !showTasks;
             profilePanel.hidden = !showProfile;
-            document.getElementById("schedule-tab").setAttribute("aria-selected", String(!showProfile));
+            document.getElementById("schedule-tab").setAttribute("aria-selected", String(!showProfile && !showTasks));
+            document.getElementById("tasks-tab").setAttribute("aria-selected", String(showTasks));
             document.getElementById("profile-tab").setAttribute("aria-selected", String(showProfile));
             if (showProfile) {
                 renderProfileForm();
                 document.getElementById("profile-username").focus();
+            } else if (showTasks) {
+                document.getElementById("task-title").focus();
             } else {
                 document.getElementById("selected-day-heading").focus();
             }
@@ -3253,9 +3409,9 @@ def home():
             welcomeView.hidden = true;
             scheduleView.hidden = false;
             page.classList.add("is-planning");
-            document.getElementById("planner-greeting").textContent = `Welcome, ${firstName}. Plan your week below.`;
-            document.querySelector(".topbar .eyebrow").textContent = "WEEKDAY PLANNER";
-            document.title = "Your Schedule | 7-Diamond";
+            document.getElementById("planner-greeting").textContent = `Welcome, ${firstName}. Choose a date to add events, or use your separate to-do list.`;
+            document.querySelector(".topbar .eyebrow").textContent = "CALENDAR + TO-DO LIST";
+            document.title = "Your Planner | 7-Diamond";
             renderDay();
             document.getElementById("planner-heading").focus();
             initializeProfile(firstName);
@@ -3300,16 +3456,17 @@ def home():
             exit.onfinish = () => openSchedule(firstName);
         });
 
-        document.querySelectorAll(".day-tab").forEach((tab) => {
-            tab.addEventListener("click", () => {
-                selectedDay = tab.dataset.day;
-                editingEntry = null;
-                renderDay();
-            });
-        });
-
         document.getElementById("schedule-tab").addEventListener("click", () => switchPlannerView("schedule"));
+        document.getElementById("tasks-tab").addEventListener("click", () => switchPlannerView("tasks"));
         document.getElementById("profile-tab").addEventListener("click", () => switchPlannerView("profile"));
+        document.getElementById("calendar-previous").addEventListener("click", () => changeCalendarMonth(-1));
+        document.getElementById("calendar-next").addEventListener("click", () => changeCalendarMonth(1));
+        document.getElementById("calendar-today").addEventListener("click", () => {
+            selectedDate = todayKey;
+            calendarMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+            editingEntry = null;
+            renderDay();
+        });
         document.getElementById("settings-button").addEventListener("click", () => settingsDialog.showModal());
         document.getElementById("settings-close").addEventListener("click", () => settingsDialog.close());
         document.getElementById("settings-done").addEventListener("click", () => settingsDialog.close());
@@ -3403,14 +3560,14 @@ def home():
             event.preventDefault();
             const form = event.currentTarget;
             const values = new FormData(form);
-            const day = selectedDay;
+            const day = selectedDate;
             const entry = {
                 id: makeId(),
                 title: values.get("title").trim(),
                 time: values.get("time"),
                 ...(scheduleImageData ? { imageData: scheduleImageData } : {})
             };
-            planner[day].schedule.push(entry);
+            ensurePlannerDay(day).schedule.push(entry);
             form.reset();
             scheduleImageData = "";
             document.getElementById("schedule-image-preview").hidden = true;
@@ -3424,11 +3581,11 @@ def home():
             event.preventDefault();
             const form = event.currentTarget;
             const values = new FormData(form);
-            const day = selectedDay;
+            const day = tasksDay;
             const entry = {
                 id: makeId(),
                 title: values.get("title").trim(),
-                time: values.get("time"),
+                time: "",
                 completed: false
             };
             planner[day].tasks.push(entry);

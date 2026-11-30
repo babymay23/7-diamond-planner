@@ -2,6 +2,10 @@
 
 A responsive Flask planner with an offline-capable browser shell, local change queue, and shared PostgreSQL storage.
 
+## Calendar and to-do list
+
+The Calendar view shows a full month. Choose any date to add timed schedule events and optional images; dates with events are marked on the calendar. The separate To-do list is not tied to a calendar date, and tasks can be checked off independently. Existing weekday schedule items are moved to their next matching calendar date when the database is upgraded, and existing weekday tasks are carried into the separate to-do list.
+
 ## Render deployment
 
 1. Upload the files in this folder to a GitHub repository.
