@@ -372,25 +372,6 @@ def read_public_leaderboard(backup=False):
     }
 
 
-def read_person_points(person_key, backup=False):
-    initialize_planner_database(backup)
-    connection = connect_planner_database(backup)
-    try:
-        result = execute_planner_query(
-            connection,
-            """SELECT COALESCE(SUM(points_delta), 0)
-               FROM planner_score_events WHERE person_key = ?""",
-            (person_key,),
-        ).fetchone()
-        revision = execute_planner_query(
-            connection,
-            "SELECT revision FROM planner_revision WHERE id = 1",
-        ).fetchone()[0]
-    finally:
-        connection.close()
-    return result[0], revision
-
-
 def apply_score_event(event, backup=False):
     initialize_planner_database(backup)
     connection = connect_planner_database(backup)
@@ -788,7 +769,7 @@ def admin_required():
 
 @app.after_request
 def prevent_admin_api_caching(response):
-    if request.path.startswith("/api/admin/") or request.path.startswith("/api/my/") or request.path.startswith("/api/access/") or request.path == "/api/leaderboard":
+    if request.path.startswith("/api/admin/") or request.path.startswith("/api/access/") or request.path == "/api/leaderboard":
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -806,30 +787,6 @@ def get_admin_session():
         configured=configured,
         authenticated=admin_required(),
         personName=session.get("display_name", ""),
-    )
-
-
-@app.get("/api/access/session")
-def get_access_session():
-    person_key = session.get("person_key")
-    if not isinstance(person_key, str):
-        return jsonify(authenticated=False, isAdmin=admin_required())
-    try:
-        person = read_person(person_key)
-    except Exception:
-        app.logger.exception("Could not verify access-code session")
-        return jsonify(error="Access verification is temporarily unavailable."), 503
-    if (
-        person is None
-        or not person["isActive"]
-        or session.get("access_version") != person["accessVersion"]
-    ):
-        session.clear()
-        return jsonify(authenticated=False, isAdmin=False)
-    return jsonify(
-        authenticated=True,
-        isAdmin=person["isAdmin"],
-        personName=person["displayName"],
     )
 
 
@@ -884,37 +841,6 @@ def login_access_code():
 def logout_access_code():
     session.clear()
     return jsonify(authenticated=False)
-
-
-@app.get("/api/my/points")
-def get_my_points():
-    person_key = session.get("person_key")
-    if not isinstance(person_key, str):
-        return jsonify(error="Enter your personal access code to see your points."), 401
-    try:
-        person = read_person(person_key)
-        if (
-            person is None
-            or not person["isActive"]
-            or session.get("access_version") != person["accessVersion"]
-        ):
-            session.clear()
-            return jsonify(error="This access code is no longer active."), 401
-        try:
-            points, revision = read_person_points(person_key)
-            try:
-                backup_points, backup_revision = read_person_points(person_key, backup=True)
-                if backup_revision > revision:
-                    points = backup_points
-            except Exception:
-                app.logger.exception("Could not read backup personal points")
-        except Exception:
-            app.logger.exception("Could not read primary personal points; trying backup")
-            points, _ = read_person_points(person_key, backup=True)
-        return jsonify(personName=person["displayName"], points=points)
-    except Exception:
-        app.logger.exception("Could not read personal points from primary or backup")
-        return jsonify(error="Your points are temporarily unavailable."), 503
 
 
 @app.get("/health")
@@ -2066,8 +1992,6 @@ def home():
         .admin-roster-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
         .access-code-result { margin: 12px 0; padding: 13px; border: 1px solid var(--gold); border-radius: 6px; background: #fff8e6; overflow-wrap: anywhere; }
         .access-code-result code { font-weight: 700; user-select: all; }
-        .personal-score { margin: 15px 0; padding: 20px; border: 1px solid var(--gold); border-radius: 8px; color: var(--blue-deep); background: linear-gradient(145deg, #fffdf7, #f8f1e3); text-align: center; }
-        .personal-score strong { display: block; margin-top: 8px; font-size: 34px; }
         .install-help { margin: 12px 0; padding-left: 22px; color: var(--muted); line-height: 1.7; }
         .install-help[hidden] { display: none; }
         .dialog-copy { margin: 8px 0 18px; color: var(--muted); font-size: 13px; line-height: 1.5; }
@@ -2202,7 +2126,6 @@ def home():
                             <button class="workspace-tab" id="leaderboard-tab" type="button" role="tab" aria-selected="false" aria-controls="leaderboard-panel">Leaderboard</button>
                             <button class="workspace-tab" id="profile-tab" type="button" role="tab" aria-selected="false" aria-controls="profile-panel">Profile</button>
                         </nav>
-                        <button class="settings-button" id="my-points-button" type="button">My points</button>
                         <button class="settings-button" id="install-button" type="button">Install app</button>
                         <button class="settings-button" id="admin-button" type="button">Admin</button>
                         <button class="settings-button" id="settings-button" type="button">Settings</button>
@@ -2392,23 +2315,6 @@ def home():
             </section>
             <p class="admin-status" id="admin-status" role="status" aria-live="polite"></p>
         </dialog>
-        <dialog class="admin-dialog" id="my-points-dialog" aria-labelledby="my-points-heading">
-            <div class="settings-heading">
-                <h2 id="my-points-heading">My points</h2>
-                <button class="quiet-button" id="my-points-close" type="button">Close</button>
-            </div>
-            <p class="dialog-copy">Sign in with the private access code given to you. Only your own total is shown here.</p>
-            <form class="admin-login-form" id="my-points-login-form">
-                <div class="field">
-                    <label for="my-points-code">Your access code</label>
-                    <input id="my-points-code" name="accessCode" type="password" autocomplete="current-password" required>
-                </div>
-                <button class="add-button" type="submit">Show my points</button>
-            </form>
-            <div class="personal-score" id="personal-score" hidden></div>
-            <button class="quiet-button" id="my-points-logout" type="button" hidden>Sign out</button>
-            <p class="admin-status" id="my-points-status" role="status" aria-live="polite"></p>
-        </dialog>
         <dialog class="admin-dialog" id="install-dialog" aria-labelledby="install-heading">
             <div class="settings-heading">
                 <h2 id="install-heading">Install 7-Diamond</h2>
@@ -2448,8 +2354,6 @@ def home():
         const adminDialog = document.getElementById("admin-dialog");
         const adminLoginForm = document.getElementById("admin-login-form");
         const adminScoreboard = document.getElementById("admin-scoreboard");
-        const myPointsDialog = document.getElementById("my-points-dialog");
-        const myPointsLoginForm = document.getElementById("my-points-login-form");
         const installDialog = document.getElementById("install-dialog");
         const showActiveCheckbox = document.getElementById("show-active");
         let selectedDate = todayKey;
@@ -3336,81 +3240,6 @@ def home():
                 status.textContent = error.message || "The person could not be added.";
             }
         });
-
-        document.getElementById("my-points-button").addEventListener("click", openMyPoints);
-        document.getElementById("my-points-close").addEventListener("click", () => myPointsDialog.close());
-        document.getElementById("my-points-login-form").addEventListener("submit", async (event) => {
-            event.preventDefault();
-            const code = document.getElementById("my-points-code");
-            const status = document.getElementById("my-points-status");
-            status.textContent = "Checking access code...";
-            try {
-                const response = await fetch("/api/access/login", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ accessCode: code.value })
-                });
-                const result = await response.json();
-                if (!response.ok) throw new Error(result.error || "Sign-in failed.");
-                code.value = "";
-                if (result.isAdmin && result.personName === "Site administrator") {
-                    throw new Error("Use a named roster account to view personal points.");
-                }
-                await refreshMyPoints();
-            } catch (error) {
-                status.textContent = error.message || "Sign-in failed.";
-            }
-        });
-
-        document.getElementById("my-points-logout").addEventListener("click", async () => {
-            const status = document.getElementById("my-points-status");
-            try {
-                const response = await fetch("/api/access/logout", { method: "POST" });
-                if (!response.ok) throw new Error("Could not sign out.");
-                document.getElementById("personal-score").hidden = true;
-                document.getElementById("my-points-logout").hidden = true;
-                myPointsLoginForm.hidden = false;
-                status.textContent = "You are signed out.";
-            } catch (error) {
-                status.textContent = error.message || "Could not sign out.";
-            }
-        });
-
-        async function refreshMyPoints() {
-            const response = await fetch("/api/my/points", { cache: "no-store" });
-            const result = await response.json();
-            if (!response.ok) throw new Error(result.error || "Your points could not be loaded.");
-            const score = document.getElementById("personal-score");
-            score.replaceChildren();
-            const label = document.createElement("span");
-            const total = document.createElement("strong");
-            label.textContent = `${result.personName}, your current total is`;
-            total.textContent = `${result.points} ${result.points === 1 ? "point" : "points"}`;
-            total.className = result.points < 0 ? "score-negative" : "score-positive";
-            score.append(label, total);
-            score.hidden = false;
-            myPointsLoginForm.hidden = true;
-            document.getElementById("my-points-logout").hidden = false;
-            document.getElementById("my-points-status").textContent = "";
-        }
-
-        async function openMyPoints() {
-            const score = document.getElementById("personal-score");
-            score.hidden = true;
-            myPointsLoginForm.hidden = false;
-            document.getElementById("my-points-logout").hidden = true;
-            document.getElementById("my-points-status").textContent = "Checking sign-in...";
-            myPointsDialog.showModal();
-            try {
-                const response = await fetch("/api/access/session", { cache: "no-store" });
-                const result = await response.json();
-                if (!response.ok) throw new Error(result.error || "Sign-in could not be checked.");
-                if (result.authenticated) await refreshMyPoints();
-                else document.getElementById("my-points-status").textContent = "";
-            } catch (error) {
-                document.getElementById("my-points-status").textContent = error.message || "Sign-in could not be checked.";
-            }
-        }
 
         function openInstallHelp() {
             const installButton = document.getElementById("install-confirm");
